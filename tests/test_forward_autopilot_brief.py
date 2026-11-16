@@ -37,7 +37,7 @@ def test_closure_comes_from_the_krx_calendar(monkeypatch):
     assert fab._krx_closure_today() == "개천절 대체공휴일"
     _pin(monkeypatch, 2026, 10, 6, 8, 50)
     assert fab._krx_closure_today() is None
-    # An unverified special session is uncertain, not closed: it may trade.
+    # A special session (the CSAT day, 10:00-16:30) is a trading day.
     _pin(monkeypatch, 2026, 11, 19, 8, 50)
     assert fab._krx_closure_today() is None
 

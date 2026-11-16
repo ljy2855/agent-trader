@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.agent_overview import market_session_overview  # noqa: E402
 from src.services import watcher as watcher_module  # noqa: E402
 from src.services.candidate_journal import in_band  # noqa: E402
+from src.services import krx_calendar  # noqa: E402
 from src.services.krx_calendar import next_regular_session_open  # noqa: E402
 from src.services.watcher_status import (  # noqa: E402
     WatcherStatusRegistry,
@@ -219,13 +220,26 @@ def test_next_open_skips_to_tomorrow_once_today_has_opened():
     assert uncertain is False
 
 
-def test_an_unverified_special_session_is_returned_but_flagged():
+def test_an_unverified_special_session_is_returned_but_flagged(monkeypatch):
     """Skipping it would name a later day as "next open" on a day the market
-    may well trade (2026-11-19, the CSAT)."""
+    may well trade (a CSAT day before KRX has announced its hours)."""
+
+    monkeypatch.setitem(
+        krx_calendar.KRX_UNCERTAIN_SESSION_DATES,
+        datetime(2026, 11, 24).date(),
+        "정규장 시간 공식 검증 대기",
+    )
+    opens, uncertain = next_regular_session_open(_at("2026-11-23 16:00"))
+    assert opens.date().isoformat() == "2026-11-24"
+    assert uncertain is True
+
+
+def test_next_open_follows_a_confirmed_late_open():
+    """2026-11-19, the CSAT: KRX moved the session to 10:00-16:30."""
 
     opens, uncertain = next_regular_session_open(_at("2026-11-18 16:00"))
-    assert opens.date().isoformat() == "2026-11-19"
-    assert uncertain is True
+    assert opens == _at("2026-11-19 10:00")
+    assert uncertain is False
 
 
 def test_past_the_supported_calendar_there_is_no_next_open():

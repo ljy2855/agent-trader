@@ -11,6 +11,7 @@ os.environ.setdefault("KIWOOM_SECRETKEY", "dummy-secretkey")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.config import Settings
+from src.services import krx_calendar
 from src.services.krx_calendar import (
     DAY_UNCERTAIN,
     SESSION_OPEN,
@@ -105,8 +106,30 @@ def test_confirmed_2026_new_year_special_session_uses_delayed_open():
     )
 
 
-def test_unverified_special_session_is_uncertain_not_regular_open():
-    at = datetime(2026, 11, 19, 10, 0, tzinfo=KST)
+def test_confirmed_2026_csat_session_opens_and_closes_an_hour_late():
+    """KRX announced 10:00-16:30 for 2026-11-19 on 2026-11-05."""
+
+    assert is_krx_trading_day(date(2026, 11, 19))
+    assert not is_krx_regular_session_open(datetime(2026, 11, 19, 9, 30, tzinfo=KST))
+    assert is_krx_regular_session_open(datetime(2026, 11, 19, 10, 0, tzinfo=KST))
+    # Open through the hour a regular day has already closed.
+    assert is_krx_regular_session_open(datetime(2026, 11, 19, 16, 0, tzinfo=KST))
+    assert is_krx_regular_session_open(datetime(2026, 11, 19, 16, 30, tzinfo=KST))
+    assert not is_krx_regular_session_open(datetime(2026, 11, 19, 16, 31, tzinfo=KST))
+
+    status = krx_regular_session_status(datetime(2026, 11, 19, 16, 0, tzinfo=KST))
+    assert session_close_datetime(status) == datetime(2026, 11, 19, 16, 30, tzinfo=KST)
+    assert closing_auction_start(status) == datetime(2026, 11, 19, 16, 20, tzinfo=KST)
+
+
+def test_unverified_special_session_is_uncertain_not_regular_open(monkeypatch):
+    # No date is waiting on an announcement right now, so park one.
+    monkeypatch.setitem(
+        krx_calendar.KRX_UNCERTAIN_SESSION_DATES,
+        date(2026, 11, 20),
+        "정규장 시간 공식 검증 대기",
+    )
+    at = datetime(2026, 11, 20, 10, 0, tzinfo=KST)
     status = krx_regular_session_status(at)
 
     assert status.state == SESSION_UNCERTAIN

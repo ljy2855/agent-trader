@@ -129,16 +129,22 @@ KRX_SPECIAL_SESSIONS: dict[date, KrxSessionHours] = {
         time(15, 30),
         "2026년 증권시장 개장식 — 정규장 1시간 지연",
     ),
+    # KRX announced on 2026-11-05 that the stock markets (ETFs included) open
+    # and close an hour late on the CSAT day.
+    date(2026, 11, 19): KrxSessionHours(
+        time(10, 0),
+        time(16, 30),
+        "2027학년도 대학수학능력시험일 — 정규장 1시간 순연",
+    ),
 }
 
 # A date goes here as soon as a likely special schedule is known but before
 # KRX has published/verified the exact stock regular-session hours. It is
 # removed only when moved to KRX_SPECIAL_SESSIONS or confirmed regular.
-KRX_UNCERTAIN_SESSION_DATES: dict[date, str] = {
-    date(2026, 11, 19): (
-        "2027학년도 대학수학능력시험일 — KRX 정규장 시간 공식 검증 대기"
-    ),
-}
+# An uncertain day has no session hours, so the watcher runs its protective
+# cycle around the clock on one. A date left here past its announcement costs
+# a day of polling a shut market, not just blocked buys.
+KRX_UNCERTAIN_SESSION_DATES: dict[date, str] = {}
 
 
 def market_holiday_name(day: date | datetime) -> str | None:
