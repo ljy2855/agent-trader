@@ -10,6 +10,8 @@ from math import floor, isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .krx_ticks import floor_to_etf_tick
+
 MODE = "etf_allocation"
 TARGETS = {"069500": "KODEX 200", "133690": "TIGER 미국나스닥100"}
 TARGET_PCT = 47
@@ -96,9 +98,71 @@ def allocation_orders(
     return {"sells": sells, "buys": buys}
 
 
+async def _paper_cash_topups(client, *, assets, holdings, prices, limits, settled_cash,
+                             allocation, open_orders, now):
+    """Size incremental paper buys. Ordinary planned buys have first claim on cash."""
+    from . import account
+
+    if now.astimezone(KST).day > 7:
+        return {"status": "outside_monthly_window", "buys": []}
+    if open_orders:
+        return {"status": "open_orders", "buys": []}
+    owned = {normalized_code(h["stock_code"]): h["quantity"] for h in holdings}
+    # During migration an outstanding legacy sale can change tomorrow's cash.
+    if owned.keys() - TARGETS.keys():
+        return {"status": "legacy_holdings", "buys": []}
+
+    budget = assets * TARGET_PCT // 100
+    reserve = assets - assets * (len(TARGETS) * TARGET_PCT) // 100
+    try:
+        cash_d2 = int(str(settled_cash).replace(",", ""))
+    except ValueError:
+        raise ValueError("모의 보충용 D+2 예수금 확인 불가") from None
+    cash = min(cash_d2, assets - sum(qty * prices[c] for c, qty in owned.items()))
+    # Reserve 1.5bp commission on the whole order, rounded up to a won.
+    def cost(code, qty):
+        return (qty * limits[code] * 100_015 + 99_999) // 100_000
+
+    regular = {r["stock_code"]: r["quantity"] for r in allocation["buys"]}
+    committed = sum(cost(c, q) for c, q in regular.items())
+    report = {"status": "evaluated", "buys": [], "cash": cash, "reserve": reserve,
+              "regular_buy_commitment": committed, "broker_limits": {}}
+    for code in TARGETS:
+        if not owned.get(code) or code in regular:
+            continue
+        deficit = budget - owned[code] * prices[code]
+        free = min(deficit, cash - reserve - committed)
+        if free < cost(code, 1):
+            continue
+        limit = limits[code]
+        read = await account.get_orderable_amount(
+            client, stk_cd=code, trde_tp="2", uv=str(limit), exp_buy_unp=str(limit),
+        )
+        rows = read.get("orderable_amount_data")
+        if not read.get("success") or read.get("warning") or not isinstance(rows, list) or len(rows) != 1:
+            raise ValueError(f"{code} 모의 보충용 주문가능현금 조회 불완전")
+        cash_qty = int(rows[0]["profa_100ord_alowq"])
+        cash_amt = int(rows[0]["profa_100ord_alow_amt"])
+        if min(cash_qty, cash_amt) < 0 or (cash_qty == 0 and cash_amt >= cost(code, 1)):
+            raise ValueError(f"{code} 주문가능현금과 수량 불일치")
+        report["broker_limits"][code] = {
+            "limit_price": limit, "orderable_cash": cash_amt, "orderable_quantity": cash_qty,
+        }
+        free = min(free, cash_amt - reserve - committed)
+        qty = min(cash_qty, max(0, free) * 100_000 // (limit * 100_015))
+        if qty:
+            committed += cost(code, qty)
+            report["buys"].append({
+                "stock_code": code, "quantity": qty, "current_price": prices[code],
+                "limit_price": limit, "max_cost": cost(code, qty),
+            })
+    return report
+
+
 async def plan_etf_allocation(client, settings, *, holding_observer=None,
                               position_budget_pct=TARGET_PCT, max_positions=2,
-                              stock_detail_cache_ttl_seconds=75, now=None, **_):
+                              stock_detail_cache_ttl_seconds=75, now=None,
+                              paper_cash_topup=False, stale_price_delta_pct=1.5, **_):
     """Publish a read-only plan in the shape consumed by IntradayWatcher."""
     from . import account, market
     from .strategy import (
@@ -174,7 +238,7 @@ async def plan_etf_allocation(client, settings, *, holding_observer=None,
                 {"source": "market_regime", "error": "지수·등락 종목 수 불완전"}
                 if not regime.get("market_data_complete") else {"source": "market_snapshot"}
             )
-    return {
+    result = {
         "success": healthy, "strategy_name": MODE, "regime": regime,
         "degraded_sources": degraded,
         "portfolio": {
@@ -193,3 +257,15 @@ async def plan_etf_allocation(client, settings, *, holding_observer=None,
             for r in deltas["buys"]
         ],
     }
+    if paper_cash_topup and healthy:
+        limits = {}
+        for code, price in prices.items():
+            cap = floor_to_etf_tick(price * (1 + stale_price_delta_pct / 100))
+            upper = _to_price(details[code]["quote"].get("upl_pric"))
+            limits[code] = max(price, min(cap, upper) if upper else cap)
+        result["paper_cash_topup"] = await _paper_cash_topups(
+            client, assets=assets, holdings=holdings, prices=prices, limits=limits,
+            settled_cash=summary.get("d2_entra"), allocation=deltas,
+            open_orders=orders["unexecuted_orders_data"], now=now,
+        )
+    return result

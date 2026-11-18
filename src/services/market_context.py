@@ -438,7 +438,7 @@ def parse_etf_daily_trend(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _kiwoom_etf(kiwoom_client: Any, code: str) -> dict[str, Any]:
+async def get_etf_daily_trend(kiwoom_client: Any, code: str) -> dict[str, Any]:
     api = ETF_APIS["ka40003"]
 
     async def fetch() -> dict[str, Any]:
@@ -507,7 +507,7 @@ async def build_market_context(
         legs.append(_settle("usd_krw_reference", _ecos_usdkrw(client, now.date())))
         if kiwoom_client is not None:
             for code in ETF_TARGETS:
-                legs.append(_settle(f"etf:{code}", _kiwoom_etf(kiwoom_client, code)))
+                legs.append(_settle(f"etf:{code}", get_etf_daily_trend(kiwoom_client, code)))
         return dict(await asyncio.gather(*legs))
 
     if http is not None:

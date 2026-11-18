@@ -80,7 +80,7 @@ def test_broker_nav_accepts_zero_padding_and_separators():
     assert verified_assets({"prsm_dpst_aset_amt": "1,200,000"}) == 1_200_000
 
 
-def stub_plan_sources(monkeypatch, *, holdings=None, orders=None, market_success=True):
+def stub_plan_sources(monkeypatch, *, holdings=None, orders=None, market_success=True, prices=PRICES):
     from src.services import account, market
 
     async def evaluation(*args, **kwargs):
@@ -101,7 +101,7 @@ def stub_plan_sources(monkeypatch, *, holdings=None, orders=None, market_success
                             for m in ("kospi", "kosdaq")},
                 "watchlist_details": [{"stock_code": code, "success": True,
                                        "quote": {"cur_prc": str(price)}}
-                                      for code, price in PRICES.items()]}
+                                      for code, price in prices.items()]}
 
     monkeypatch.setattr(account, "get_account_evaluation", evaluation)
     monkeypatch.setattr(account, "get_unexecuted_orders", unfilled)
@@ -224,3 +224,136 @@ def test_malformed_broker_holdings_never_produce_allocation_orders(monkeypatch, 
     stub_plan_sources(monkeypatch, holdings=holdings)
     with pytest.raises(ValueError):
         asyncio.run(plan_etf_allocation(None, None))
+
+
+def _trial_fixture(monkeypatch, *, first_qty=12, cash=240_000, orders=None):
+    from src.services import account
+
+    prices = {"069500": 40_000, "133690": 60_000}
+    quantities = [first_qty, 8]
+    holdings = [
+        {"stk_cd": "A" + code, "rmnd_qty": str(q), "cur_prc": str(price)}
+        for (code, price), q in zip(prices.items(), quantities)
+    ]
+    stub_plan_sources(monkeypatch, holdings=holdings, prices=prices, orders=orders)
+    calls = []
+
+    async def orderable(client, *, stk_cd, uv, exp_buy_unp, trde_tp):
+        assert uv == exp_buy_unp and trde_tp == "2"
+        calls.append(stk_cd)
+        return {"success": True, "orderable_amount_data": [{
+            "profa_100ord_alowq": str(cash // int(uv)), "profa_100ord_alow_amt": str(cash),
+        }]}
+
+    monkeypatch.setattr(account, "get_orderable_amount", orderable)
+    return calls
+
+
+def _trial_plan(*, day=1, paper=True):
+    return asyncio.run(plan_etf_allocation(
+        None, None, now=datetime(2026, 12, day, 15, 21, tzinfo=KST), paper_cash_topup=paper,
+    ))
+
+
+def test_trial_keeps_live_orders_separate_and_does_not_reuse_shared_cash(monkeypatch):
+    calls = _trial_fixture(monkeypatch, cash=172_000)
+    live = _trial_plan(paper=False)
+    assert live["allocation"] == {"buys": [], "sells": []} and calls == []
+    trial = _trial_plan()
+    assert trial["allocation"] == live["allocation"] and trial["candidate_rows"] == []
+    report = trial["paper_cash_topup"]
+    assert report["reserve"] == 72_000
+    assert calls == ["069500", "133690"]
+    assert [(r["stock_code"], r["quantity"]) for r in report["buys"]] == [("069500", 2)]
+    assert report["buys"][0]["max_cost"] <= 172_000 - report["reserve"]
+
+
+def test_trial_prioritizes_existing_rebalance_and_respects_fee(monkeypatch):
+    _trial_fixture(monkeypatch, first_qty=2, cash=600_000)
+    result = _trial_plan()
+    assert result["allocation"]["buys"][0]["stock_code"] == "069500"
+    assert result["paper_cash_topup"]["regular_buy_commitment"] > 480_000
+    assert result["paper_cash_topup"]["buys"] == []
+
+    cap = floor_to_etf_tick(40_000 * 1.015)
+    _trial_fixture(monkeypatch, cash=72_000 + cap)
+    assert _trial_plan()["paper_cash_topup"]["buys"] == []
+
+
+def test_trial_monthly_window_and_working_orders(monkeypatch):
+    calls = _trial_fixture(monkeypatch)
+    assert _trial_plan(day=8)["paper_cash_topup"]["status"] == "outside_monthly_window"
+    assert not calls
+    calls = _trial_fixture(monkeypatch, orders={
+        "success": True, "unexecuted_orders_data": [{"stk_cd": "069500"}],
+    })
+    assert _trial_plan()["paper_cash_topup"] == {"status": "open_orders", "buys": []}
+    assert not calls
+
+
+def test_paper_read_failure_only_affects_the_trial(monkeypatch):
+    from src.services import account
+
+    _trial_fixture(monkeypatch)
+    async def failed(client, **kwargs):
+        return {"success": False, "orderable_amount_data": []}
+
+    monkeypatch.setattr(account, "get_orderable_amount", failed)
+    with pytest.raises(ValueError, match="주문가능현금 조회 불완전"):
+        _trial_plan()
+    assert _trial_plan(paper=False)["success"]
+
+
+def test_paper_report_is_per_session_and_first_complete_sample_wins(tmp_path, monkeypatch):
+    from datetime import date
+    import json
+    from automation import etf_cash_topup_trial as trial
+
+    at = datetime(2026, 12, 1, 15, 21, tzinfo=KST)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz)
+
+    monkeypatch.setattr(trial, "datetime", Clock)
+    assert trial._in_auction(at)
+    assert not trial._in_auction(at.replace(minute=28))
+    assert not trial._in_auction(at.replace(day=5))
+    asyncio.run(trial.sample(date(2026, 11, 1), tmp_path))
+    assert list(tmp_path.iterdir()) == []
+    path = tmp_path / "2026-12-01.json"
+    trial._save_once(path, {"first": True})
+    trial._save_once(path, {"first": False})
+    asyncio.run(trial.sample(date(2026, 12, 1), tmp_path))
+    assert json.loads(path.read_text()) == {"first": True}
+
+
+def test_trial_compares_only_same_day_closes_and_preserves_limits(tmp_path, monkeypatch):
+    from datetime import date
+    import json
+    from automation import etf_cash_topup_trial as trial
+
+    class ReadClient:
+        async def request_access_token(self): pass
+        async def close(self): pass
+
+    day = date(2026, 12, 1)
+    path = tmp_path / "2026-12-01.json"
+    trial._save_once(path, {"topup": {"buys": [
+        {"stock_code": "069500", "quantity": 1, "limit_price": 50_000},
+        {"stock_code": "133690", "quantity": 1, "limit_price": 75_000},
+    ]}})
+    quote_day = "2026-11-30"
+    async def quote(_, code):
+        return {"date": quote_day, "close": 50_000 if code == "069500" else 75_005}
+
+    monkeypatch.setattr(trial, "Settings", lambda: None)
+    monkeypatch.setattr(trial, "KiwoomClient", lambda _: ReadClient())
+    monkeypatch.setattr(trial, "get_etf_daily_trend", quote)
+    with pytest.raises(ValueError, match="당일 ETF 종가"):
+        asyncio.run(trial._compare_close(path, day))
+    assert not path.with_suffix(".close.json").exists()
+    quote_day = day.isoformat()
+    asyncio.run(trial._compare_close(path, day))
+    rows = json.loads(path.with_suffix(".close.json").read_text())["comparisons"]
+    assert [r["within_limit"] for r in rows] == [True, False]
