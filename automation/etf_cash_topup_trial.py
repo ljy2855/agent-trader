@@ -12,6 +12,8 @@ import sys
 import tempfile
 from urllib.request import urlopen
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.config import Settings
@@ -21,6 +23,7 @@ from src.services.market_context import get_etf_daily_trend
 from src.services.krx_calendar import (
     closing_auction_start, krx_day_status, krx_regular_session_status, session_close_datetime,
 )
+from automation.etf_policy_review import DOMESTIC, PAIR, closing_scenarios, collect_pair
 
 
 def _in_auction(now: datetime) -> bool:
@@ -69,6 +72,46 @@ async def _compare_close(path: Path, day: date) -> None:
     print(f"{day} compared {len(comparisons)} paper limits to the close")
 
 
+def _emit_review(kind: str, record: dict) -> None:
+    # The PM reads only these lines from the paper CronJob pods.
+    print(f"ETF_REVIEW_{kind} " + json.dumps(record, ensure_ascii=False, allow_nan=False))
+
+
+async def _policy_close(path: Path, day: date) -> None:
+    output = path.with_suffix(".review-close.json")
+    if output.exists():
+        _emit_review("CLOSE", json.loads(output.read_text()))
+        return
+    sample = json.loads(path.read_text())
+    if "target_pct" not in sample:  # A cash-only sample from the original trial format.
+        return
+    quotes = {}
+    missing = []
+    client = KiwoomClient(Settings())
+    try:
+        await client.request_access_token()
+        for code in (DOMESTIC, *PAIR):
+            try:
+                row = await get_etf_daily_trend(client, code)
+                price = row.get("close")
+                if row["date"] != day.isoformat() or not price or not isfinite(price) or price <= 0:
+                    raise ValueError("same-day close unavailable")
+                quotes[code] = {k: row.get(k) for k in ("close", "date", "nav", "premium_pct")}
+            except (ValueError, KeyError, RuntimeError, httpx.HTTPError):
+                missing.append(code)
+    finally:
+        await client.close()
+    report = {"date": day.isoformat(), "closes": quotes, "missing_closes": missing,
+              "topup_status": sample["topup"]["status"]}
+    if missing:
+        _emit_review("CLOSE", report)
+        raise RuntimeError(f"{day} ETF 비교 종가 미확인: {missing}")
+    if sample["topup"]["status"] == "evaluated":
+        report["scenarios"] = closing_scenarios(sample, quotes)
+    _save_once(output, report)
+    _emit_review("CLOSE", json.loads(output.read_text()))
+
+
 async def sample(month: date, directory: Path) -> None:
     now = datetime.now(KST)
     day = now.date()
@@ -78,9 +121,16 @@ async def sample(month: date, directory: Path) -> None:
     path = directory / f"{day}.json"
     close = session_close_datetime(krx_regular_session_status(now))
     if close and now > close:
-        await _compare_close(path, day)
+        try:
+            await _compare_close(path, day)
+        finally:
+            await _policy_close(path, day)
         return
-    if path.exists():
+    book_path = path.with_suffix(".book.json")
+    if book_path.exists():
+        _emit_review("AUCTION", json.loads(book_path.read_text()))
+        return
+    if path.exists() and "target_pct" not in json.loads(path.read_text()):
         print(f"{day} already sampled")
         return
     if not _in_auction(now):
@@ -96,26 +146,42 @@ async def sample(month: date, directory: Path) -> None:
     client = KiwoomClient(settings)
     try:
         await client.request_access_token()
-        plan = await plan_etf_allocation(
-            client, settings, now=now, paper_cash_topup=True,
-            stale_price_delta_pct=config["stale_price_delta_pct"],
-            position_budget_pct=config["position_budget_pct"], max_positions=config["max_positions"],
-        )
+        if not path.exists():
+            plan = await plan_etf_allocation(
+                client, settings, now=now, paper_cash_topup=True,
+                stale_price_delta_pct=config["stale_price_delta_pct"],
+                position_budget_pct=config["position_budget_pct"], max_positions=config["max_positions"],
+            )
+            if not plan["success"]:
+                raise RuntimeError(f"불완전한 배분 자료: {plan['degraded_sources']}")
+            finished = datetime.now(KST)
+            if finished.date() != day or not _in_auction(finished):
+                raise RuntimeError("자료 조회 중 동시호가 제출 시간 종료")
+            report = {
+                "sampled_at": finished.isoformat(), "mode": "paper",
+                "target_pct": config["position_budget_pct"], "assets": plan["portfolio"]["estimated_assets"],
+                "prices": plan["allocation_prices"],
+                "holdings": {h["stock_code"]: h["quantity"] for h in plan["holdings"]},
+                "baseline": plan["allocation"], "topup": plan["paper_cash_topup"],
+            }
+            _save_once(path, report)
+            print(f"{day} {report['topup']['status']}, paper top-up proposals: {len(report['topup']['buys'])}")
+        start = datetime.now(KST)
+        quotes = await collect_pair(client, day, config["stale_price_delta_pct"])
+        finished = datetime.now(KST)
+        if start.date() != day or finished.date() != day or not _in_auction(start) or not _in_auction(finished):
+            raise RuntimeError("ETF 비교 호가가 동시호가 제출 시간 밖")
+        book = {"date": day.isoformat(), "started_at": start.isoformat(), "finished_at": finished.isoformat(),
+                "quotes": quotes}
+        # A transient failure can be retried within the auction. Keep the dated
+        # observation in logs, but do not freeze it as the day's final book.
+        if any("ka10007" in row["missing"] or "cash_orderable_qty" in row["missing"] for row in quotes.values()):
+            _emit_review("AUCTION", book)
+            raise RuntimeError("ETF 비교 조회 일부 실패")
+        _save_once(book_path, book)
+        _emit_review("AUCTION", json.loads(book_path.read_text()))
     finally:
         await client.close()
-    if not plan["success"]:
-        raise RuntimeError(f"불완전한 배분 자료: {plan['degraded_sources']}")
-    finished = datetime.now(KST)
-    if finished.date() != day or not _in_auction(finished):
-        raise RuntimeError("자료 조회 중 동시호가 제출 시간 종료")
-    report = {
-        "sampled_at": finished.isoformat(), "mode": "paper", "assets": plan["portfolio"]["estimated_assets"],
-        "prices": plan["allocation_prices"],
-        "holdings": {h["stock_code"]: h["quantity"] for h in plan["holdings"]},
-        "baseline": plan["allocation"], "topup": plan["paper_cash_topup"],
-    }
-    _save_once(path, report)
-    print(f"{day} {report['topup']['status']}, paper top-up proposals: {len(report['topup']['buys'])}")
 
 
 if __name__ == "__main__":
