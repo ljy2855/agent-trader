@@ -21,8 +21,7 @@ its own note. Treating it as return would have silently reported the
 2. A day whose move is larger than trading could produce is dropped from
    the chain and reported.
 
-Neither is a substitute for a real cash-flow feed, and Kiwoom's catalog has
-no deposits/withdrawals history API. A flow smaller than the bound is
+Neither is a substitute for reconciling dated external flows. A flow smaller than the bound is
 indistinguishable from return and will be counted as one — `excluded_days`
 and `note` exist so the reader knows the limit rather than trusting a number
 that looks exact.
@@ -30,6 +29,7 @@ that looks exact.
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any
 
 # KRX caps a single name at ±30% a day. With position_budget_pct=60 and
@@ -151,6 +151,16 @@ def _chain(returns: list[float]) -> float:
     return (total - 1.0) * 100.0
 
 
+def _max_drawdown(returns: list[float]) -> float:
+    level = peak = 1.0
+    worst = 0.0
+    for change in returns:
+        level *= 1 + change
+        peak = max(level, peak)
+        worst = min(worst, level / peak - 1)
+    return round(100 * worst, 2)
+
+
 # Trailing lengths reported alongside the full window. One window is a
 # choice, and the choice can decide the verdict: measured 2026-09-21 on the
 # same account, alpha ran from +16.57p over 54 trading days to -10.87p over
@@ -163,23 +173,25 @@ class _Span:
     """Chained result for one list of days."""
 
     __slots__ = ("account_pct", "index_pct", "matched_pct", "exposure",
-                 "used_days", "excluded")
+                 "used_days", "excluded", "account_mdd", "index_mdd")
 
     def __init__(self, account_pct, index_pct, matched_pct, exposure,
-                 used_days, excluded):
+                 used_days, excluded, account_mdd, index_mdd):
         self.account_pct = account_pct
         self.index_pct = index_pct
         self.matched_pct = matched_pct      # index return at the account's exposure
         self.exposure = exposure            # mean invested fraction, or None
         self.used_days = used_days
         self.excluded = excluded
+        self.account_mdd = account_mdd
+        self.index_mdd = index_mdd
 
 
 def _measure(
     days: list[str],
     acct: dict[str, float],
     idx: dict[str, float],
-    max_daily_move_pct: float,
+    max_daily_move_pct: float | None,
     expo: dict[str, float] | None = None,
 ) -> _Span:
     """Chain the legs over the same days, dropping suspected cash flows.
@@ -203,7 +215,7 @@ def _measure(
         if a0 <= 0 or i0 <= 0:
             continue
         a_ret = (a1 - a0) / a0
-        if abs(a_ret) * 100.0 > max_daily_move_pct:
+        if max_daily_move_pct is not None and abs(a_ret) * 100.0 > max_daily_move_pct:
             # Larger than trading can produce, so almost certainly a deposit
             # or withdrawal. Drop the index leg for the same day too — the
             # comparison is only meaningful over identical spans.
@@ -231,6 +243,8 @@ def _measure(
         (sum(exposures) / len(exposures)) if exposures else None,
         len(acct_returns),
         excluded,
+        _max_drawdown(acct_returns),
+        _max_drawdown(idx_returns),
     )
 
 
@@ -268,7 +282,7 @@ def compare_series(
     account_points: list[dict[str, Any]],
     idx: dict[str, float],
     *,
-    max_daily_move_pct: float = MAX_PLAUSIBLE_DAILY_MOVE_PCT,
+    max_daily_move_pct: float | None = MAX_PLAUSIBLE_DAILY_MOVE_PCT,
     trailing_windows: tuple[int, ...] = TRAILING_WINDOWS,
     with_exposure: bool = True,
 ) -> dict[str, Any]:
@@ -324,12 +338,10 @@ def compare_series(
                 )
             windows.append(row)
 
-    note = (
-        "총자산 시계열은 입출금을 포함한다. 일별 수익률을 체인해 한 번의 "
-        "입출금이 구간 전체를 오염시키지 않게 했고, 매매로 설명 불가한 "
-        f"±{max_daily_move_pct:g}% 초과 급변일은 제외했다. "
-        "키움에 입출금 내역 API가 없어 그보다 작은 입출금은 수익률에 섞인다."
-    )
+    note = "계좌와 비교 지표의 같은 기간 수익률을 일별로 연결했다."
+    if max_daily_move_pct is not None:
+        note += (f" 입출금 추정 기준은 일일 자산 변동 ±{max_daily_move_pct:g}% 초과다. "
+                 "개별 입출금 내역을 대사하지 않아 작은 입출금이 섞일 수 있다.")
     if excluded:
         note += (
             f" 제외 {len(excluded)}일 — 제외일은 지수 쪽에서도 같이 빠지므로"
@@ -345,6 +357,8 @@ def compare_series(
         "account_return_pct": round(account_pct, 2),
         "index_return_pct": round(index_pct, 2),
         "alpha_pct": round(account_pct - index_pct, 2),
+        "account_max_drawdown_pct": span.account_mdd,
+        "index_max_drawdown_pct": span.index_mdd,
         "index_start": round(idx[days[0]], 2),
         "index_end": round(idx[days[-1]], 2),
         "windows": windows,
@@ -399,7 +413,7 @@ def weighted_portfolio_series(
         day_return = 0.0
         for code, weight in weights.items():
             p0, p1 = closes[code][prev], closes[code][cur]
-            if p0 <= 0:
+            if not all(isfinite(p) and p > 0 for p in (p0, p1)):
                 return {}
             day_return += weight * (p1 / p0 - 1.0)
         level *= 1.0 + day_return
@@ -414,7 +428,7 @@ def build_allocation_comparison(
     *,
     names: dict[str, str] | None = None,
     source: str = "",
-    max_daily_move_pct: float = MAX_PLAUSIBLE_DAILY_MOVE_PCT,
+    max_daily_move_pct: float | None = MAX_PLAUSIBLE_DAILY_MOVE_PCT,
     trailing_windows: tuple[int, ...] = TRAILING_WINDOWS,
 ) -> dict[str, Any]:
     """The account against the allocation it is meant to hold.

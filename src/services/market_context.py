@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from ..constants import ETF_APIS
+from .krx_calendar import krx_regular_session_status, session_close_datetime
 from .etf_allocation import TARGETS as ETF_TARGETS
 
 KST = timezone(timedelta(hours=9))
@@ -236,7 +237,7 @@ def parse_yahoo_futures(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _yahoo_chart(
-    http: httpx.AsyncClient, symbol: str, *, range_: str, ttl: float
+    http: httpx.AsyncClient, symbol: str, *, range_: str, ttl: float, cache_suffix: str = ""
 ) -> dict[str, Any]:
     async def fetch() -> dict[str, Any]:
         response = await http.get(
@@ -246,7 +247,7 @@ async def _yahoo_chart(
         response.raise_for_status()
         return parse_yahoo_chart(response.json())
 
-    return await _cached(f"yahoo:{symbol}:{range_}", ttl, fetch)
+    return await _cached(f"yahoo:{symbol}:{range_}{cache_suffix}", ttl, fetch)
 
 
 async def _yahoo_futures(http: httpx.AsyncClient, symbol: str, *, ttl: float) -> dict[str, Any]:
@@ -293,6 +294,7 @@ async def fetch_daily_closes(
     symbols: dict[str, str],
     *,
     range_: str = "6mo",
+    confirmed_krx: bool = False,
     http: httpx.AsyncClient | None = None,
 ) -> dict[str, dict[str, float]]:
     """{key: {YYYY-MM-DD: close}} from Yahoo daily bars, cached for an hour.
@@ -304,11 +306,27 @@ async def fetch_daily_closes(
     """
 
     async def run(client: httpx.AsyncClient) -> dict[str, dict[str, float]]:
+        now = datetime.now(KST)
+        close = session_close_datetime(krx_regular_session_status(now))
+        # Do not reuse an intraday snapshot for the post-close wrap.
+        suffix = f":closed:{now.date()}" if confirmed_krx and close and now >= close else ""
         charts = await asyncio.gather(
-            *(_yahoo_chart(client, symbol, range_=range_, ttl=TTL_DAILY)
+            *(_yahoo_chart(client, symbol, range_=range_, ttl=300 if suffix else TTL_DAILY,
+                           cache_suffix=suffix)
               for symbol in symbols.values())
         )
-        return {key: dict(chart["bars"]) for key, chart in zip(symbols, charts)}
+        histories = {}
+        for key, chart in zip(symbols, charts):
+            prices = dict(chart["bars"])
+            if confirmed_krx:
+                day = date.fromisoformat(chart["last_date"])
+                session = krx_regular_session_status(datetime.combine(day, datetime.min.time(), KST))
+                end = session_close_datetime(session)
+                stamp = datetime.fromisoformat(chart["as_of"]) if chart["as_of"] else None
+                if not end or not stamp or min(stamp, now) < end:
+                    prices.pop(chart["last_date"], None)
+            histories[key] = prices
+        return histories
 
     if http is not None:
         return await run(http)

@@ -1,5 +1,6 @@
 """Application configuration and settings management."""
 
+from datetime import date
 from functools import lru_cache
 
 from pydantic import Field, HttpUrl, model_validator
@@ -50,6 +51,10 @@ class Settings(BaseSettings):
         description="Whether to use mock API endpoint (for KRX testing)",
     )
     timeout_seconds: float = Field(10.0, description="HTTP client timeout in seconds")
+    etf_benchmark_base_date: date | None = Field(
+        None, alias="KIWOOM_ETF_BENCHMARK_BASE_DATE",
+        description="Last close before the ETF allocation took effect",
+    )
     allow_direct_live_orders: bool = Field(
         False,
         alias="KIWOOM_ALLOW_DIRECT_LIVE_ORDERS",

@@ -16,6 +16,7 @@ from .agent_overview import build_agent_overview, build_agent_timeline, fetch_wa
 from .config import get_settings
 from .dashboard import (
     build_dashboard_snapshot,
+    etf_scorecard_api,
     _default_start_date,
     _render_dashboard_page,
     _today_ymd,
@@ -275,6 +276,8 @@ class KiwoomMCPServer:
                 end_date,
             )
             return JSONResponse(payload)
+
+        self.mcp.custom_route("/api/etf_scorecard", methods=["GET"])(etf_scorecard_api)
 
         @self.mcp.custom_route("/api/agent_overview", methods=["GET"])
         async def agent_overview_api(_: Request) -> JSONResponse:
