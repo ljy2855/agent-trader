@@ -5,7 +5,7 @@ import asyncio
 from datetime import datetime
 
 from src.services import account, market
-from src.services.etf_allocation import KST
+from src.services.etf_allocation import KST, normalized_code
 from src.services.krx_ticks import floor_to_etf_tick
 from src.services.strategy import to_price
 
@@ -70,11 +70,15 @@ def closing_scenarios(sample, closes):
     """Compare theoretical whole-share weights. Sale proceeds are not broker buying power."""
     assets = sample["assets"]
     target = sample["target_pct"]
-    holdings = sample["holdings"]
+    holdings = {normalized_code(code): qty for code, qty in sample["holdings"].items()}
+    if len(holdings) != len(sample["holdings"]):
+        raise ValueError("duplicate ETF holding after code normalization")
     domestic_qty = holdings.get(DOMESTIC, 0)
     for orders, sign in ((sample["baseline"]["sells"], -1), (sample["baseline"]["buys"], 1),
                          (sample["topup"]["buys"], 1)):
-        domestic_qty += sign * sum(o["quantity"] for o in orders if o["stock_code"] == DOMESTIC)
+        domestic_qty += sign * sum(
+            o["quantity"] for o in orders if normalized_code(o["stock_code"]) == DOMESTIC
+        )
     domestic_value = domestic_qty * closes[DOMESTIC]["close"]
     budget = max(0, min(assets * target // 100, assets * (2 * target) // 100 - domestic_value))
     positions = {}

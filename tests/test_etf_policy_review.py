@@ -16,15 +16,26 @@ def paper_sample():
     }
 
 
-def test_whole_share_scenarios_use_one_domestic_position_and_preserve_cash():
+@pytest.mark.parametrize("prefix", ["", "A"])
+def test_whole_share_scenarios_use_one_domestic_position_and_preserve_cash(prefix):
     closes = {"069500": {"close": 13_000}, "133690": {"close": 15_000}, "379810": {"close": 5_000}}
-    result = review.closing_scenarios(paper_sample(), closes)
+    sample = paper_sample()
+    sample["holdings"] = {prefix + code: qty for code, qty in sample["holdings"].items()}
+    sample["topup"]["buys"][0]["stock_code"] = prefix + review.DOMESTIC
+    result = review.closing_scenarios(sample, closes)
     # Four domestic shares use 52%; the common 6% reserve leaves 42%.
     assert result["common_domestic_qty"] == 4
     keep, swap = (result["positions"][c] for c in review.PAIR)
     assert (keep["target_qty_before_costs"], swap["target_qty_before_costs"]) == (2, 8)
     assert (keep["gap_pp"], swap["gap_pp"]) == (17, 7)
     assert (keep["nasdaq_trade_value_krw"], swap["nasdaq_trade_value_krw"]) == (0, 70_000)
+
+
+def test_ambiguous_holding_aliases_do_not_hide_a_position():
+    sample = paper_sample()
+    sample["holdings"]["A069500"] = 6
+    with pytest.raises(ValueError, match="duplicate ETF holding"):
+        review.closing_scenarios(sample, {})
 
 
 def test_pair_distinguishes_pre_sale_capacity_zero_from_unavailable(monkeypatch):
