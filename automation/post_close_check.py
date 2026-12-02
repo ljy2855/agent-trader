@@ -546,7 +546,7 @@ def check_ingress(kube: Kube, report: Report, namespace: str, deployment: str) -
 # Runs on the agent host through ``ssh <host> python3 - <day> <project>``.
 # Read-only: it lists files, reads the daemon log and asks multica for issues.
 AGENT_HOST_PROBE = r'''
-import json, os, re, shutil, subprocess, sys
+import json, os, re, shutil, subprocess, sys, time
 day, project = sys.argv[1], sys.argv[2]
 home = os.path.expanduser("~")
 out = {}
@@ -577,26 +577,40 @@ if detected:
 ps = subprocess.run(["ps", "-eo", "pid,lstart,args"], capture_output=True, text=True).stdout
 out["daemon_processes"] = [l.strip() for l in ps.splitlines() if "multica daemon start" in l and "grep" not in l]
 multica = shutil.which("multica") or "/usr/local/bin/multica"
+
+
+def ask_multica(args):
+    # The Multica service now and then answers with a transient server error
+    # (2026-12-02: the day's search failed once, then passed four times in a
+    # row), so ask up to three times before giving up. Returns (json, error).
+    error = ""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(3)
+        done = subprocess.run([multica] + args, capture_output=True, text=True)
+        try:
+            return json.loads(done.stdout), None
+        except Exception:
+            error = (done.stderr or done.stdout).strip()[:300]
+    return None, error or "no output"
+
+
 issues = []
 if project:
-    search = subprocess.run([multica, "issue", "search", day, "--project", project, "--include-closed",
-                             "--limit", "50", "--output", "json"], capture_output=True, text=True)
-    try:
-        found = json.loads(search.stdout).get("issues", [])
-    except Exception:
-        found, out["issue_search_error"] = [], (search.stderr or search.stdout)[:300]
-    for issue in found:
-        runs = subprocess.run([multica, "issue", "runs", issue["identifier"], "--output", "json"],
-                              capture_output=True, text=True)
-        try:
-            run_rows = json.loads(runs.stdout)
-        except Exception:
-            run_rows = []
-        issues.append({
+    found, error = ask_multica(["issue", "search", day, "--project", project, "--include-closed",
+                                "--limit", "50", "--output", "json"])
+    if error:
+        out["issue_search_error"] = error
+    for issue in (found or {}).get("issues", []):
+        run_rows, runs_error = ask_multica(["issue", "runs", issue["identifier"], "--output", "json"])
+        row = {
             "identifier": issue.get("identifier"), "title": issue.get("title"), "status": issue.get("status"),
             "runs": [{"status": r.get("status"), "error": r.get("error"), "started_at": r.get("started_at"),
-                      "completed_at": r.get("completed_at")} for r in run_rows],
-        })
+                      "completed_at": r.get("completed_at")} for r in run_rows or []],
+        }
+        if runs_error:
+            row["runs_error"] = runs_error
+        issues.append(row)
 out["issues"] = issues
 print(json.dumps(out, ensure_ascii=False))
 '''
@@ -636,13 +650,23 @@ def grade_agent_host(report: Report, probe: dict[str, Any]) -> None:
         report.add(INFO, "agents", f"codex update check: latest {check.get('latest_version')} at {check.get('last_checked_at')}")
     if len(probe.get("daemon_processes") or []) != 1:
         report.add(WARN, "agents", f"multica daemon processes: {probe.get('daemon_processes')}")
+    # Without the issue list the day's agent runs went unchecked, which must
+    # not read as a clean pass.
+    if probe.get("issue_search_error"):
+        report.add(WARN, "agents", (
+            f"multica issue search failed, the day's agent runs were not checked: {probe['issue_search_error'][:200]}"
+        ))
     for issue in probe.get("issues") or []:
+        label = f"{issue.get('identifier')} [{issue.get('status')}] {issue.get('title')}"
+        if issue.get("runs_error"):
+            report.add(WARN, "agents", f"{label}: multica issue runs failed: {issue['runs_error'][:200]}")
+            continue
         runs = issue.get("runs") or []
         failed = [r for r in runs if r.get("status") not in ("completed",)]
         grade = ALERT if failed else OK
         report.add(grade, "agents", (
-            f"{issue.get('identifier')} [{issue.get('status')}] {issue.get('title')}: "
-            f"runs {[r.get('status') for r in runs]}" + (f" errors {[r.get('error') for r in failed]}" if failed else "")
+            f"{label}: runs {[r.get('status') for r in runs]}"
+            + (f" errors {[r.get('error') for r in failed]}" if failed else "")
         ))
 
 
