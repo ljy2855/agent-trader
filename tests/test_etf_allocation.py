@@ -1,5 +1,7 @@
 """Allocation properties: cash reserve, whole shares, timing and bad data."""
+from collections import Counter
 from datetime import datetime
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 import asyncio
 import math
@@ -77,6 +79,92 @@ def test_broker_nav_cannot_be_missing_negative_or_coerced_from_invalid_data(valu
 
 def test_broker_nav_accepts_zero_padding_and_separators():
     assert verified_assets({"prsm_dpst_aset_amt": "000001200000"}) == 1_200_000
+
+
+@pytest.mark.parametrize("faults, success, account_calls, sector_calls", [
+    ({"kt00004": [502]}, True, 2, 1),
+    ({"ka20003": [3003]}, True, 1, 2),
+    ({"ka10075": [3003]}, True, 1, 1),
+    ({"ka20003": [3003, 3003]}, False, 1, 2),
+    ({"kt00004": [502], "ka20003": [3003]}, False, 2, 1),
+    ({"ka20003": [1511]}, False, 1, 1),
+    ({"kt00004": [502, 502]}, False, 2, 0),
+])
+def test_plan_retries_only_the_failed_read_once_per_tick(
+    monkeypatch, faults, success, account_calls, sector_calls,
+):
+    from src.services import etf_allocation
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(etf_allocation.asyncio, "sleep", sleep)
+    calls = Counter()
+    observed = []
+
+    class Broker:
+        async def post(self, path, *, headers, json):
+            api_id = headers["api-id"]
+            calls[api_id] += 1
+            errors = faults.get(api_id, [])
+            code = errors[calls[api_id] - 1] if calls[api_id] <= len(errors) else 0
+            if code == 502:
+                response = httpx.Response(502, request=httpx.Request("POST", "https://example.invalid" + path))
+                response.raise_for_status()
+            if code:
+                message = "error[3003](-995:fail to getConnection ax_fid)" if code == 3003 else "invalid input"
+                return httpx.Response(200, json={"return_code": 3, "return_msg": message})
+            return httpx.Response(200, json={
+                "return_code": 0, "prsm_dpst_aset_amt": "1200000", "stk_acnt_evlt_prst": [],
+                "oso": [], "rising": "500", "fall": "500", "flu_rt": "0", "cur_prc": "100000",
+            })
+
+    async def observe(holdings):
+        observed.append(holdings)
+
+    run = plan_etf_allocation(Broker(), None, holding_observer=observe, stock_detail_cache_ttl_seconds=0)
+    if not sector_calls:
+        with pytest.raises(ValueError, match="502"):
+            asyncio.run(run)
+        assert not observed
+    else:
+        result = asyncio.run(run)
+        assert result["success"] is success
+        assert bool(result["allocation"]["buys"]) is success
+        assert observed == [[]]
+    assert (calls["kt00004"], calls["ka20003"]) == (account_calls, sector_calls)
+    assert calls["ka10075"] == (2 if "ka10075" in faults else int(bool(sector_calls)))
+    assert sleep.await_count == int(account_calls == 2 or sector_calls == 2 or "ka10075" in faults)
+
+
+@pytest.mark.parametrize("api_id,path", [
+    ("kt10000", "/api/dostk/ordr"), ("kt00004", "/api/dostk/ordr"),
+])
+def test_planner_transport_rejects_writes_before_sending(api_id, path):
+    from src.services.etf_allocation import _PlannerReadClient
+
+    broker = AsyncMock()
+    with pytest.raises(ValueError, match="unexpected ETF planner endpoint"):
+        asyncio.run(_PlannerReadClient(broker).post(path, headers={"api-id": api_id}, json={}))
+    broker.post.assert_not_awaited()
+
+
+def test_unfilled_order_retry_keeps_the_page_cursor_and_previous_rows(monkeypatch):
+    from src.services import account, etf_allocation
+
+    monkeypatch.setattr(etf_allocation.asyncio, "sleep", AsyncMock())
+    broker = AsyncMock()
+    broker.post.side_effect = [
+        httpx.Response(200, headers={"cont-yn": "Y", "next-key": "second"},
+                       json={"return_code": 0, "oso": [{"ord_no": "one"}]}),
+        httpx.Response(200, json={"return_code": 3003, "return_msg": "fail to getConnection ax_fid"}),
+        httpx.Response(200, json={"return_code": 0, "oso": [{"ord_no": "two"}]}),
+    ]
+    client = etf_allocation._PlannerReadClient(broker)
+    result = asyncio.run(account.get_unexecuted_orders(client, "0", "0", "1"))
+    assert result["unexecuted_orders_data"] == [{"ord_no": "one"}, {"ord_no": "two"}]
+    first, failed, retry = broker.post.await_args_list
+    assert "next-key" not in first.kwargs["headers"]
+    assert failed.kwargs["headers"]["next-key"] == "second"
+    assert retry == failed
     assert verified_assets({"prsm_dpst_aset_amt": "1,200,000"}) == 1_200_000
 
 

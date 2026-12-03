@@ -5,11 +5,17 @@ the watcher's ledger/reconciliation path. No order API is imported here.
 """
 from __future__ import annotations
 
+import asyncio
+import logging
 from datetime import datetime
 from math import floor, isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
+
+from ..constants import API_BY_ID
+from .kiwoom_client import ACCOUNT_QUERY_SPACING_SECONDS
 from .krx_ticks import floor_to_etf_tick
 
 MODE = "etf_allocation"
@@ -17,6 +23,54 @@ TARGETS = {"069500": "KODEX 200", "133690": "TIGER 미국나스닥100"}
 TARGET_PCT = 47
 BAND_PCT = 10
 KST = ZoneInfo("Asia/Seoul")
+log = logging.getLogger(__name__)
+
+# Exactly the read endpoints used to build one ETF plan. Order submission and
+# broker reconciliation use the original client outside this scope.
+_PLAN_READ_IDS = {
+    "kt00004", "ka10075", "ka20001", "ka20003", "ka10027", "ka10030",
+    "ka10032", "ka10007", "ka10004", "ka10005",
+}
+
+
+class _PlannerReadClient:
+    """Spend at most one extra transient-error retry across the entire plan."""
+
+    def __init__(self, client):
+        self._client = client
+        self._retry_used = False
+
+    async def post(self, path, *, headers, json):
+        api_id = headers["api-id"]
+        if api_id not in _PLAN_READ_IDS or path != API_BY_ID[api_id].url:
+            raise ValueError(f"unexpected ETF planner endpoint: {api_id}")
+        try:
+            response = await self._client.post(path, headers=headers, json=json)
+        except httpx.HTTPStatusError as error:
+            if self._retry_used or api_id != "kt00004" or error.response.status_code != 502:
+                raise
+            reason = "HTTP 502"
+        else:
+            if self._retry_used:
+                return response
+            payload = response.json()
+            if not isinstance(payload, dict) or payload.get("return_code") in (None, 0, "0"):
+                return response
+            message = str(payload.get("return_msg") or "")
+            if "fail to getConnection ax_fid" not in message or (
+                "[3003]" not in message and str(payload["return_code"]) != "3003"
+            ):
+                return response
+            reason = "Kiwoom 3003"
+
+        self._retry_used = True
+        log.info("ETF planner retrying read %s after %s", api_id, reason)
+        await asyncio.sleep(ACCOUNT_QUERY_SPACING_SECONDS)
+        response = await self._client.post(path, headers=headers, json=json)
+        payload = response.json()
+        if isinstance(payload, dict) and str(payload.get("return_code")) == "0":
+            log.info("ETF planner read %s recovered after %s", api_id, reason)
+        return response
 
 
 def normalized_code(value: Any) -> str:
@@ -173,7 +227,8 @@ async def plan_etf_allocation(client, settings, *, holding_observer=None,
     if position_budget_pct != TARGET_PCT or max_positions != 2:
         raise ValueError("etf_allocation requires position_budget_pct=47 and max_positions=2")
     now = now or datetime.now(KST)
-    evaluation = await account.get_account_evaluation(client)
+    reads = _PlannerReadClient(client)
+    evaluation = await account.get_account_evaluation(reads)
     summary, holdings = _normalize_holding_rows(evaluation)
     if holding_observer is not None and evaluation.get("success"):
         await holding_observer(holdings)
@@ -196,9 +251,9 @@ async def plan_etf_allocation(client, settings, *, holding_observer=None,
     if len(source_positions) != len(holdings):
         raise ValueError("ETF 배분 보유종목 누락")
     assets = verified_assets(summary)
-    orders = await account.get_unexecuted_orders(client, "0", "0", "1")
+    orders = await account.get_unexecuted_orders(reads, "0", "0", "1")
     snapshot = await market.get_market_snapshot(
-        client, watchlist=list(TARGETS), leaders_limit=1,
+        reads, watchlist=list(TARGETS), leaders_limit=1,
         stock_detail_cache_ttl_seconds=stock_detail_cache_ttl_seconds,
         leaders_market_tp="001",
     )
