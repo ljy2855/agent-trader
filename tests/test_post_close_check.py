@@ -1,6 +1,9 @@
 """Post-close check: day selection, CronJob grading, log parsing, verdict."""
 
 import importlib
+import json
+import os
+import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -349,6 +352,41 @@ def test_daemon_codex_binary_removed_is_an_alert():
 def test_failed_agent_run_is_an_alert():
     issues = [{"identifier": "X-2", "title": "brief", "status": "todo", "runs": [{"status": "failed", "error": "quota"}]}]
     assert pc.ALERT in _grades(_probe(issues=issues))
+
+
+def test_failed_issue_search_is_a_warning_not_a_clean_pass():
+    probe = _probe(issues=[], issue_search_error="The Multica service is temporarily unavailable (server error).")
+    assert _grades(probe).count(pc.WARN) == 1
+
+
+def test_failed_run_lookup_is_a_warning_not_a_clean_pass():
+    issues = [{"identifier": "X-3", "title": "wrap", "status": "in_review", "runs": [], "runs_error": "server error"}]
+    grades = _grades(_probe(issues=issues))
+    assert pc.WARN in grades and grades.count(pc.OK) == 1  # the one OK is the codex check
+
+
+def test_agent_host_probe_retries_a_transient_multica_failure(tmp_path):
+    # A fake multica that fails its first call and answers afterwards; the
+    # probe should retry instead of recording an error.
+    calls = tmp_path / "calls"
+    fake = tmp_path / "multica"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f"n=$(cat {calls} 2>/dev/null || echo 0); echo $((n+1)) > {calls}\n"
+        "if [ \"$n\" = 0 ]; then echo 'temporarily unavailable' >&2; exit 1; fi\n"
+        "if [ \"$2\" = search ]; then echo '{\"issues\": [{\"identifier\": \"X-1\", \"title\": \"wrap\", \"status\": \"done\"}]}';\n"
+        "else echo '[{\"status\": \"completed\"}]'; fi\n"
+    )
+    fake.chmod(0o755)
+    probe_src = pc.AGENT_HOST_PROBE.replace("time.sleep(3)", "pass")
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "HOME": str(tmp_path)}
+    done = subprocess.run([sys.executable, "-", "2026-11-20", "project"], input=probe_src,
+                          capture_output=True, text=True, env=env, timeout=60)
+    assert done.returncode == 0, done.stderr
+    probe = json.loads(done.stdout)
+    assert "issue_search_error" not in probe
+    assert probe["issues"] == [{"identifier": "X-1", "title": "wrap", "status": "done",
+                                "runs": [{"status": "completed", "error": None, "started_at": None, "completed_at": None}]}]
 
 
 def test_verdict_is_the_worst_grade():
