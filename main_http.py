@@ -3,6 +3,7 @@
 import asyncio
 import os
 
+from src.mcp_debug_log import http_run_options
 from src.mcp_server import mcp_server
 
 
@@ -27,11 +28,13 @@ async def _serve() -> None:
             confirm_live_execution=_env_bool("KIWOOM_BACKGROUND_CONFIRM_LIVE_TRADING", False),
         )
 
+    # MCP_DEBUG_LOG=1 adds per-request /mcp diagnostics; off adds nothing.
     await mcp_server.mcp.run_http_async(
         host=host,
         port=port,
         path="/mcp",
         transport="streamable-http",
+        **http_run_options(mcp_server.mcp),
     )
 
 
