@@ -1420,6 +1420,9 @@ DASHBOARD_HTML = r"""<!doctype html>
       if (kind === "currency") {
         return new Intl.NumberFormat("ko-KR").format(parsed) + "원";
       }
+      if (kind === "pp") {
+        return new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 2 }).format(parsed) + "%p";
+      }
       if (kind === "ratio") {
         return new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 2 }).format(parsed) + "%";
       }

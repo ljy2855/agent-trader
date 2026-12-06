@@ -18,6 +18,7 @@ os.environ.setdefault("KIWOOM_APPKEY", "dummy-appkey")
 os.environ.setdefault("KIWOOM_SECRETKEY", "dummy-secretkey")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.services import krx_calendar  # noqa: E402
 from src.services.daily_risk import (  # noqa: E402
     BLOCK_ACCOUNT_DATA,
     BLOCK_CALENDAR_UNCERTAIN,
@@ -913,7 +914,7 @@ def test_unsupported_year_never_becomes_an_implicit_trading_day(tmp_path):
     breaker = DailyEntryBreaker(
         DailyRiskLimits(),
         state_path=tmp_path / "daily_risk_state.json",
-        now=_at(2027, 1, 4),
+        now=_at(2028, 1, 3),
     )
 
     decision = breaker.check_new_entry()
@@ -924,7 +925,19 @@ def test_unsupported_year_never_becomes_an_implicit_trading_day(tmp_path):
     payload = breaker.to_dict()
     assert payload["calendar"]["state"] == "uncertain"
     assert payload["calendar"]["supported"] is False
-    assert payload["calendar"]["observed_at"] == _at(2027, 1, 4).isoformat()
+    assert payload["calendar"]["observed_at"] == _at(2028, 1, 3).isoformat()
+
+
+def test_reset_skips_the_uncertain_2027_opening_day():
+    """A 2026-12-30 latch resets on 1/5: 1/4 waits on KRX's opening notice."""
+
+    schedule = next_trading_day_status(date(2026, 12, 30))
+
+    assert schedule.resets_on == date(2027, 1, 5)
+    assert schedule.exact is False
+    assert schedule.uncertain_dates == (date(2027, 1, 4),)
+    assert should_reset(date(2026, 12, 30), date(2027, 1, 4)) is False
+    assert should_reset(date(2026, 12, 30), date(2027, 1, 5)) is True
 
 
 def test_year_boundary_without_calendar_preserves_latch_on_restart(tmp_path):
@@ -933,27 +946,27 @@ def test_year_boundary_without_calendar_preserves_latch_on_restart(tmp_path):
     latched = DailyEntryBreaker(
         limits,
         state_path=state_path,
-        now=_at(2026, 12, 30, 14),
+        now=_at(2027, 12, 30, 14),
     )
     latched.observe(
         read_account_daily_snapshot(
             {"daily_pl_krw": -60_000, "estimated_assets": 1_000_000}
         ),
-        now=_at(2026, 12, 30, 14),
+        now=_at(2027, 12, 30, 14),
     )
 
     assert latched.tripped is True
-    assert next_trading_day(date(2026, 12, 30)) is None
-    assert should_reset(date(2026, 12, 30), date(2027, 1, 4)) is False
+    assert next_trading_day(date(2027, 12, 30)) is None
+    assert should_reset(date(2027, 12, 30), date(2028, 1, 3)) is False
 
     restarted = DailyEntryBreaker(
         limits,
         state_path=state_path,
-        now=_at(2027, 1, 4),
+        now=_at(2028, 1, 3),
     )
     assert restarted.tripped is True
-    assert restarted.state.trading_day == "2026-12-30"
-    assert restarted.roll_day(_at(2027, 2, 1)) is False
+    assert restarted.state.trading_day == "2027-12-30"
+    assert restarted.roll_day(_at(2028, 2, 1)) is False
 
     payload = restarted.to_dict()
     assert payload["trip_code"] == BLOCK_DAILY_LOSS_KRW
@@ -963,18 +976,26 @@ def test_year_boundary_without_calendar_preserves_latch_on_restart(tmp_path):
     assert payload["calendar"]["state"] == "uncertain"
 
 
-def test_uncertain_special_session_delays_reset_to_next_definite_day(tmp_path):
-    schedule = next_trading_day_status(date(2026, 11, 18))
-    assert schedule.resets_on == date(2026, 11, 20)
+def test_uncertain_special_session_delays_reset_to_next_definite_day(
+    tmp_path, monkeypatch
+):
+    # No date is waiting on an announcement right now, so park one (a Tuesday).
+    monkeypatch.setitem(
+        krx_calendar.KRX_UNCERTAIN_SESSION_DATES,
+        date(2026, 11, 24),
+        "정규장 시간 공식 검증 대기",
+    )
+    schedule = next_trading_day_status(date(2026, 11, 23))
+    assert schedule.resets_on == date(2026, 11, 25)
     assert schedule.exact is False
-    assert schedule.uncertain_dates == (date(2026, 11, 19),)
+    assert schedule.uncertain_dates == (date(2026, 11, 24),)
 
     state_path = tmp_path / "daily_risk_state.json"
     limits = DailyRiskLimits(max_daily_new_entries=1)
     before = DailyEntryBreaker(
         limits,
         state_path=state_path,
-        now=_at(2026, 11, 18, 14),
+        now=_at(2026, 11, 23, 14),
     )
     before.record_new_entry()
     assert before.check_new_entry().allowed is False
@@ -982,17 +1003,26 @@ def test_uncertain_special_session_delays_reset_to_next_definite_day(tmp_path):
     uncertain = DailyEntryBreaker(
         limits,
         state_path=state_path,
-        now=_at(2026, 11, 19),
+        now=_at(2026, 11, 24),
     )
     assert uncertain.tripped is True
-    assert uncertain.to_dict()["resets_on"] == "2026-11-20"
+    assert uncertain.to_dict()["resets_on"] == "2026-11-25"
     assert uncertain.to_dict()["reset_schedule"]["exact"] is False
     assert uncertain.to_dict()["calendar"]["state"] == "uncertain"
 
     after = DailyEntryBreaker(
         limits,
         state_path=state_path,
-        now=_at(2026, 11, 20),
+        now=_at(2026, 11, 25),
     )
     assert after.tripped is False
     assert after.state.new_entries == 0
+
+
+def test_confirmed_special_session_is_an_ordinary_reset_day():
+    """The CSAT day trades (10:00-16:30), so the latch resets on it."""
+
+    schedule = next_trading_day_status(date(2026, 11, 18))
+    assert schedule.resets_on == date(2026, 11, 19)
+    assert schedule.exact is True
+    assert schedule.uncertain_dates == ()

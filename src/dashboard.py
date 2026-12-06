@@ -15,7 +15,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from .agent_overview import build_agent_overview
+from .agent_overview import build_agent_overview, build_etf_scorecard
 from .config import Settings, get_settings
 from .dashboard_template import DASHBOARD_HTML
 from .services import account, benchmark, etf_allocation, krx_calendar, market, market_context
@@ -440,8 +440,9 @@ def _realized_table_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _target_allocation_card(comparison: dict[str, Any]) -> dict[str, Any]:
     """Performance card: the account against the allocation it should hold."""
 
-    card: dict[str, Any] = {"label": "목표 배분 대비", "kind": "ratio", "tone": "neutral", "value": ""}
+    card: dict[str, Any] = {"label": "목표 배분 대비", "kind": "pp", "tone": "neutral", "value": ""}
     if not comparison.get("available"):
+        card.update(kind="text", value="비교 보류")
         card["detail"] = comparison.get("reason") or ""
         return card
     gap = comparison.get("alpha_pct")
@@ -451,7 +452,9 @@ def _target_allocation_card(comparison: dict[str, Any]) -> dict[str, Any]:
     card["detail"] = (
         f"계좌 {comparison.get('account_return_pct'):+.2f}% · 목표 배분 "
         f"{comparison.get('index_return_pct'):+.2f}% · {comparison.get('compared_days')}거래일 "
-        f"({comparison.get('start_date')}~{comparison.get('end_date')}, %p 차이)"
+        f"({comparison.get('start_date')}~{comparison.get('end_date')}) · "
+        f"최대낙폭 계좌 {comparison['account_max_drawdown_pct']:.2f}%, "
+        f"목표 {comparison['index_max_drawdown_pct']:.2f}%"
     )
     return card
 
@@ -462,7 +465,7 @@ async def _target_allocation_closes() -> dict[str, Any]:
     symbols = {code: f"{code}.KS" for code in etf_allocation.TARGETS}
     api_id = "yahoo:" + ",".join(symbols.values())
     try:
-        closes = await market_context.fetch_daily_closes(symbols)
+        closes = await market_context.fetch_daily_closes(symbols, confirmed_krx=True)
     except Exception as exc:  # noqa: BLE001 - a benchmark leg must not break the page
         return {"success": False, "api_id": api_id, "message": f"{type(exc).__name__}: {exc}"[:200]}
     return {
@@ -475,21 +478,46 @@ async def _target_allocation_closes() -> dict[str, Any]:
 
 
 def _target_allocation_comparison(
-    account_points: list[dict[str, Any]], closes_result: dict[str, Any]
+    account_points: list[dict[str, Any]], closes_result: dict[str, Any],
+    period_result: dict[str, Any], start: date, end: date,
 ) -> dict[str, Any]:
     if not closes_result.get("success"):
         return {
             "available": False,
             "reason": f"목표 배분 ETF 일봉 조회 실패: {closes_result.get('message')}",
         }
+    if start > end:
+        return {"available": False, "reason": "ETF 운용 전 기간"}
+    # kt00016 gives gross cash and securities transfers over the requested
+    # period. Even equal deposits and withdrawals can distort a return path.
+    period = _first_record(period_result, "profit_detail_data")
+    fields = ("termin_tot_trns", "termin_tot_pymn", "termin_tot_inq", "termin_tot_outq")
+    flows = [_to_int(period.get(key)) for key in fields]
+    if not period_result.get("success") or period_result.get("warning") or None in flows:
+        return {"available": False, "reason": "기간 입출금·입출고 확인 불가"}
+    if any(flows):
+        return {"available": False, "reason": "조회 기간에 입출금·입출고가 있어 일별 수익률 대사 필요"}
     weights = {code: etf_allocation.TARGET_PCT / 100 for code in etf_allocation.TARGETS}
-    return benchmark.build_allocation_comparison(
-        account_points,
+    points = [p for p in account_points if start.isoformat() <= p["date"] <= end.isoformat()]
+    comparison = benchmark.build_allocation_comparison(
+        points,
         closes_result["closes"],
         weights,
         names=etf_allocation.TARGETS,
         source="Yahoo 일봉 — KRX 15:30 종가 (비공식)",
+        max_daily_move_pct=None,  # external flows verified above
     )
+    if comparison["available"]:
+        first = date.fromisoformat(comparison["start_date"])
+        last = date.fromisoformat(comparison["end_date"])
+        common = set(benchmark.account_series(points)).intersection(
+            *(closes_result["closes"][c] for c in weights))
+        for offset in range((last - first).days + 1):
+            day = first + timedelta(days=offset)
+            if krx_calendar.is_krx_trading_day(day) and day.isoformat() not in common:
+                return {"available": False, "reason": f"{day} 계좌 또는 ETF 종가 누락"}
+        comparison["note"] = "조회 기간 입출금·입출고 0 확인. 공통 종가 기준, ETF 분배금·현금 이자 제외."
+    return comparison
 
 
 async def build_dashboard_snapshot(
@@ -501,7 +529,9 @@ async def build_dashboard_snapshot(
     """Collect and normalize dashboard data from Kiwoom APIs."""
 
     # Total-asset chart spans a wider window than the trade tables.
-    asset_series_start = _default_start_date(60)
+    range_end = _parse_ymd(end_date)
+    asset_series_start = max(_ymd(range_end - timedelta(days=179)),
+                             min(start_date, _ymd(range_end - timedelta(days=60))))
     today = _today_ymd()
     trades_end = min(end_date, today)
     # Both trade tables cover at most the three months ka10073 answers. For
@@ -589,10 +619,15 @@ async def build_dashboard_snapshot(
         index_bars,
         benchmark_summary.get("excluded_days") or [],
     )
+    requested_start = _parse_ymd(start_date)
+    policy_base = getattr(settings, "etf_benchmark_base_date", None)
     benchmark_summary["target_allocation"] = _target_allocation_comparison(
         asset_series.get("points") or [],
-        allocation_closes_result,
-    )
+        allocation_closes_result, profit_detail_result,
+        max(requested_start, policy_base or requested_start), range_end,
+    ) if asset_series_result.get("success") and not asset_series_result.get("warning") else {
+        "available": False, "reason": "일별 계좌자산 조회 불완전"
+    }
 
     holdings_rows: list[dict[str, Any]] = []
     if isinstance(evaluation_record.get("stk_acnt_evlt_prst"), list):
@@ -1213,6 +1248,10 @@ async def _favicon(_: Request) -> Response:
     return Response(status_code=204)
 
 
+async def etf_scorecard_api(_: Request) -> JSONResponse:
+    return JSONResponse(await build_etf_scorecard())
+
+
 def create_dashboard_app(
     *,
     data_loader: DashboardLoader | None = None,
@@ -1263,6 +1302,7 @@ def create_dashboard_app(
         Route("/", endpoint=_homepage),
         Route("/favicon.ico", endpoint=_favicon),
         Route("/api/dashboard", endpoint=dashboard_api),
+        Route("/api/etf_scorecard", endpoint=etf_scorecard_api),
         Route("/api/agent_overview", endpoint=agent_overview_api),
     ]
     return Starlette(routes=routes, lifespan=lifespan)

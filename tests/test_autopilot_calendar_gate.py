@@ -32,9 +32,12 @@ class FakeMultica:
 def test_closures_come_from_the_krx_calendar():
     assert gate.closure(date(2026, 10, 5)) == "개천절 대체공휴일"
     assert gate.closure(date(2026, 10, 6)) is None
-    # Unverified special session and an unsupported year are uncertain, not shut.
+    # A special session trades; an uncertain day or an unsupported year is
+    # not shut.
     assert gate.closure(date(2026, 11, 19)) is None
+    assert gate.closure(date(2027, 1, 1)) == "신정"
     assert gate.closure(date(2027, 1, 4)) is None
+    assert gate.closure(date(2028, 1, 3)) is None
 
 
 def test_holiday_fires_nothing(monkeypatch):

@@ -36,12 +36,12 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 
-from .services import krx_calendar, market_context
+from .services import etf_allocation, etf_forecasts, krx_calendar, market_context
 from .services.strategy import BELOW_MA_MAX_DIP_PCT
 from .services.agent_timeline import build_rows, normalize_stock_code
 
@@ -316,6 +316,66 @@ def _fetch_comments(ctx: _MulticaContext, issue: dict[str, Any]) -> list[dict[st
     if isinstance(data, list):
         return data
     return (data or {}).get("comments", []) or []
+
+
+async def _collect_etf_scorecard(ctx, autopilot_id, first, now):
+    sessions = etf_forecasts.completed_sessions(now, first)
+    days = [d for d in sessions[-etf_forecasts.WINDOW:] if d >= first]
+    if not days:
+        return etf_forecasts.score_forecasts([], [], {}, {})
+    history, closes = await asyncio.gather(
+        asyncio.to_thread(_run_cli, ctx, ["autopilot", "runs", autopilot_id,
+                                         "--limit", "100", "--output", "json"]),
+        market_context.fetch_daily_closes(
+            {code: f"{code}.KS" for code in etf_allocation.TARGETS}, confirmed_krx=True),
+    )
+    runs = history if isinstance(history, list) else history["runs"]
+    first_runs = {}
+    for run in runs:
+        stamp = etf_forecasts.timestamp(run.get("triggered_at"))
+        if not stamp or stamp.date() not in days:
+            continue
+        day = stamp.date()
+        if day not in first_runs or stamp < first_runs[day][0]:
+            first_runs[day] = (stamp, run)
+    limit = asyncio.Semaphore(4)
+
+    async def read(day, run):
+        if not run.get("issue_id"):
+            return day, {"status": "missing_brief"}
+        async with limit:
+            try:
+                comments = await asyncio.to_thread(_fetch_comments, ctx, {"id": run["issue_id"]})
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                return day, {"status": "comment_read_failed"}
+        return day, etf_forecasts.read_forecast(day, run, comments)
+
+    forecasts = dict(await asyncio.gather(*(read(d, run) for d, (_, run) in first_runs.items())))
+    return etf_forecasts.score_forecasts(sessions, days, forecasts, closes)
+
+
+_scorecard_lock = asyncio.Lock()
+_scorecard_cache: tuple[float, dict] = (0, {})
+
+
+async def build_etf_scorecard() -> dict:
+    global _scorecard_cache
+    ctx = _multica_ctx()
+    autopilot = os.getenv("ETF_FORECAST_AUTOPILOT_ID")
+    start = os.getenv("ETF_FORECAST_START_DATE")
+    if not ctx or not autopilot or not start:
+        return {"available": False, "reason": "ETF 장전 예측 수집 미설정"}
+    async with _scorecard_lock:
+        if time.monotonic() < _scorecard_cache[0]:
+            return _scorecard_cache[1]
+        try:
+            first = date.fromisoformat(start)
+            result = await _collect_etf_scorecard(ctx, autopilot, first, datetime.now(KST))
+            result["study_start"] = start
+        except Exception as exc:
+            result = {"available": False, "reason": f"{type(exc).__name__}: {exc}"[:240]}
+        _scorecard_cache = (time.monotonic() + 60, result)
+        return result
 
 
 async def build_agent_timeline(

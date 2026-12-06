@@ -612,7 +612,7 @@ def test_dashboard_routes_render_with_loader_override() -> None:
     assert captured == {"start_date": "20260301", "end_date": "20260324"}
 
 
-def _allocation_snapshot(monkeypatch, closes=None):
+def _allocation_snapshot(monkeypatch, closes=None, *, base=None, start="20261101", flow="0"):
     """A snapshot with a three-day asset series and nothing else."""
 
     def empty(api_id: str, key: str):
@@ -640,6 +640,13 @@ def _allocation_snapshot(monkeypatch, closes=None):
             {"dt": "20261111", "prsm_dpst_aset_amt": "1060800"},
         ])
 
+    async def period(*_args):
+        return _ok("kt00016", "profit_detail_data", [{
+            "termin_tot_trns": flow, "termin_tot_pymn": flow,
+            "termin_tot_inq": "000000000000", "termin_tot_outq": "000000000000",
+        }])
+
+    monkeypatch.setattr(dashboard_module.account, "get_daily_account_profit_detail", period)
     monkeypatch.setattr(dashboard_module.account, "get_daily_estimated_asset", assets)
     monkeypatch.setattr(dashboard_module.market, "get_index_daily_bars", empty("ka20006", "index_daily_bars"))
     monkeypatch.setattr(dashboard_module, "_today_ymd", lambda: "20261111")
@@ -652,8 +659,9 @@ def _allocation_snapshot(monkeypatch, closes=None):
     return asyncio.run(
         dashboard_module.build_dashboard_snapshot(
             client=object(),
-            settings=SimpleNamespace(use_mock=False, active_base_url="https://api.kiwoom.com/"),
-            start_date="20261101",
+            settings=SimpleNamespace(use_mock=False, active_base_url="https://api.kiwoom.com/",
+                                     etf_benchmark_base_date=base),
+            start_date=start,
             end_date="20261111",
         )
     )
@@ -694,6 +702,23 @@ def test_target_allocation_failure_is_reported_and_breaks_nothing(monkeypatch) -
     target = payload["benchmark"]["target_allocation"]
     assert target["available"] is False and "조회 실패" in target["reason"]
     card = {c["label"]: c for c in payload["performance"]}["목표 배분 대비"]
-    assert card["value"] == ""  # the UI hides cards without a value
+    assert card["value"] == "비교 보류" and "조회 실패" in card["detail"]
     source = {s["title"]: s for s in payload["sources"]}["목표 배분 ETF 일봉 (Yahoo, 벤치마크)"]
     assert source["status"] == "error"
+
+
+def test_target_window_starts_at_later_of_policy_base_and_user_filter(monkeypatch):
+    from datetime import date
+
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+    closes = {code: dict(zip(days, [80, 100, 90])) for code in ("069500", "133690")}
+    for base, start in [(date(2026, 11, 10), "20261101"), (date(2026, 11, 9), "20261110")]:
+        out = _allocation_snapshot(monkeypatch, closes, base=base, start=start)
+        target = out["benchmark"]["target_allocation"]
+        assert target["start_date"] == days[1] and target["compared_days"] == 1
+        assert target["account_return_pct"] == 2
+        assert target["index_max_drawdown_pct"] == -9.4
+        assert target["account_max_drawdown_pct"] == 0
+    for flow in ("", "000000001000"):
+        target = _allocation_snapshot(monkeypatch, closes, flow=flow)["benchmark"]["target_allocation"]
+        assert not target["available"] and "입출금" in target["reason"]

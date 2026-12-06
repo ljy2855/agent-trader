@@ -161,7 +161,7 @@ def test_an_exclusion_warns_that_endpoints_will_not_reconcile():
 
 
 def test_a_flow_smaller_than_the_bound_is_admitted_and_the_note_says_so():
-    """Honesty about the limit: there is no cash-flow feed to check against.
+    """The index estimate uses only total assets and does not reconcile flows.
 
     A 5% deposit is indistinguishable from a 5% gain here. The number must
     not pretend otherwise.
@@ -175,7 +175,7 @@ def test_a_flow_smaller_than_the_bound_is_admitted_and_the_note_says_so():
 
     assert out["excluded_days"] == []
     assert out["account_return_pct"] == 5.0
-    assert "입출금 내역 API가 없어" in out["note"]
+    assert "작은 입출금이 섞일 수 있다" in out["note"]
 
 
 def test_a_limit_move_on_a_real_session_is_not_mistaken_for_a_flow():

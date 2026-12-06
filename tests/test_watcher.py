@@ -2405,7 +2405,7 @@ def test_unsupported_calendar_blocks_buy_but_all_protective_paths_continue(
     breaker = DailyEntryBreaker(
         DailyRiskLimits(),
         state_path=None,
-        now=datetime(2027, 1, 4, 10, 0, tzinfo=KST),
+        now=datetime(2028, 1, 3, 10, 0, tzinfo=KST),
     )
     w = _build_watcher(breaker=breaker)
 
@@ -2436,7 +2436,7 @@ def test_unsupported_calendar_blocks_buy_but_all_protective_paths_continue(
         stock_code="333333",
         stock_name="보호취소",
         snapshot={"qty": "10", "order_no": "OR-CALENDAR"},
-        detected_at=datetime(2027, 1, 4, 10, 0, tzinfo=KST),
+        detected_at=datetime(2028, 1, 3, 10, 0, tzinfo=KST),
         reason="stale",
         suggested_action="cancel_order",
         metadata={"order_no": "OR-CALENDAR"},
@@ -6852,8 +6852,8 @@ def test_off_hours_sleep_follows_a_delayed_special_session():
 
 def test_off_hours_sleep_falls_back_past_the_supported_calendar():
     w = _build_watcher()
-    # Year-end closure, and 2027 is not a verified year: no open to aim at.
-    assert w._off_hours_sleep_seconds(_closed_session(2026, 12, 31, 20, 0)) == 600
+    # Year-end closure, and 2028 is not a verified year: no open to aim at.
+    assert w._off_hours_sleep_seconds(_closed_session(2027, 12, 31, 20, 0)) == 600
 
 
 def test_loop_ticks_at_the_open_after_an_off_hours_restart(tmp_path):

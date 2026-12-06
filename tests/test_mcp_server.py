@@ -212,6 +212,7 @@ def test_dashboard_routes_are_registered() -> None:
             paths = {getattr(route, "path", None) for route in app.routes}
             assert "/api/dashboard" in paths
             assert "/api/agent_overview" in paths
+            assert "/api/etf_scorecard" in paths
             # Separate from the overview on purpose: its Multica comment fan-out
             # costs seconds and must not block the live status card.
             assert "/api/agent_timeline" in paths
