@@ -1,10 +1,21 @@
-# Tests on GitHub-hosted runners. Safe for pull requests from forks: no
-# secrets, read-only token, never the self-hosted runner.
+# Tests and the image build, on GitHub-hosted runners. Safe for pull requests
+# from forks: no secrets, read-only token, never the self-hosted runner.
+# deploy.yml calls this same workflow with upload-image: true, so a pull
+# request exercises exactly the build that a deploy will ship.
 name: ci
 
 on:
   pull_request:
   workflow_call:
+    inputs:
+      upload-image:
+        description: "Keep the built image as the image-oci artifact for the deploy job"
+        type: boolean
+        default: false
+    outputs:
+      digest:
+        description: "Manifest digest of the built image"
+        value: ${{ jobs.build.outputs.digest }}
 
 permissions:
   contents: read
@@ -25,3 +36,55 @@ jobs:
         run: uv sync --frozen
       - name: Test (network blocked by tests/conftest.py)
         run: uv run python -m pytest -q
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.layout.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build linux/amd64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          no-cache: true
+          provenance: false
+          sbom: false
+          push: false
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          outputs: |
+            type=oci,dest=${{ runner.temp }}/image,tar=false
+            type=docker,name=kiwoom-mcp:smoke
+      - name: Smoke-test the image (no network, dummy keys)
+        run: >-
+          docker run --rm --network none
+          -v "$GITHUB_WORKSPACE/.github/scripts/image_smoke.py:/smoke.py:ro"
+          kiwoom-mcp:smoke python /smoke.py
+      - name: Read the manifest digest
+        id: layout
+        run: |
+          set -euo pipefail
+          index="$RUNNER_TEMP/image/index.json"
+          [[ $(jq '.manifests | length' "$index") == 1 ]] || { echo "::error::expected one manifest"; exit 1; }
+          [[ $(jq -r '.manifests[0].mediaType' "$index") == application/vnd.oci.image.manifest.v1+json ]] \
+            || { echo "::error::expected a single-platform image manifest"; exit 1; }
+          digest=$(jq -r '.manifests[0].digest' "$index")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image ${GITHUB_SHA} -> $digest"
+      - if: inputs.upload-image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-oci
+          path: ${{ runner.temp }}/image
+          retention-days: 7
+          compression-level: 0 # layers are already gzip
+          if-no-files-found: error
