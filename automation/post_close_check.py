@@ -11,7 +11,8 @@ Gathering those by hand meant re-deriving a dozen commands every time, so this
 script does it in one pass and prints a graded summary.
 
 It only reads. It calls ``kubectl get``, ``kubectl get --raw`` (watcher
-``/state`` and ``/ledger``, MCP ``/api/dashboard``, and the kubelet's rotated
+``/state`` and ``/ledger``, MCP ``/api/dashboard``, and, only when the current
+log file does not reach back to the start of the day, the kubelet's rotated
 container log files through ``nodes/proxy``) and ``kubectl logs``, and,
 when ``--agent-host`` is given, runs a fixed read-only probe over ssh. It never
 places, cancels or changes orders, workloads, config or secrets, and it never
@@ -20,6 +21,13 @@ sends anything anywhere: the operator writes the message and sends it.
 The dashboard reads the account through the same app key the watcher uses and
 some of those reads are limited to one a second, so the script will not fetch
 it while the session is open unless ``--allow-session-reads`` is passed.
+
+A read-only account (``view`` in the namespaces, ``get`` on the two
+services' proxy, ``get/list`` nodes) is enough on most days. It has no
+``nodes/proxy``: the kubelet authorizes a WebSocket upgrade (a GET) to
+``/exec`` with that same permission, so it is not a read-only grant. On a day
+the kubelet rotated a log after midnight, such an account counts only the
+current file and the check says from what time.
 
 Kubelet log timestamps carry the node's offset; they are converted to KST.
 The watcher's own log text is UTC, ``/state`` and the ledger are KST.
@@ -95,6 +103,11 @@ _ROTATED_LOG = re.compile(r'href="(\d+\.log\.(\d{8}-\d{6})(?:\.gz)?)"')
 _HTTP_LINE = re.compile(r'HTTP Request: (?:GET|POST) \S+/(?P<endpoint>[^/\s"]+) "HTTP/1\.1 (?P<status>\d{3})')
 _LEVEL = re.compile(r"\s(WARNING|ERROR|CRITICAL)\s")
 _INGRESS_EMPTY_MCP = re.compile(r'"POST /mcp HTTP/1\.1" 200 0 .*?(\d+)ms\s*$')
+#: A container's first log line follows its start within this; a current log
+#: file that begins later than that was started by a rotation.
+FIRST_LINE_AFTER_START = timedelta(minutes=5)
+#: Enough of the head of a log to hold its first line.
+LOG_HEAD_BYTES = 65536
 
 
 @dataclass
@@ -314,6 +327,35 @@ def rotated_log_files(listing: str, since: datetime) -> list[str]:
     return sorted(found, key=lambda name: found[name], reverse=True)
 
 
+def current_log_covers(first_line: str | None, since: datetime, started: datetime | None) -> bool:
+    """Whether a container's current log file holds every line from ``since`` on.
+
+    ``first_line`` is the first ``kubectl logs --timestamps`` line of the
+    current file and ``started`` the container's start. A file that begins at
+    or before ``since`` cannot have lines from ``since`` on in an older file.
+    One that begins within ``FIRST_LINE_AFTER_START`` of the container's
+    start has never been rotated, so this container has no older file. Any
+    other file was opened by a rotation after ``since``: the lines before it
+    are in rotated files. An empty or unreadable head proves nothing.
+    """
+
+    line = _kubelet_line(first_line) if first_line else None
+    if line is None:
+        return False
+    if line.at <= since:
+        return True
+    return started is not None and timedelta(0) <= line.at - started <= FIRST_LINE_AFTER_START
+
+
+def container_started(pod: dict[str, Any], container: str) -> datetime | None:
+    """When the running ``container`` of ``pod`` started, in KST."""
+
+    for status in pod.get("status", {}).get("containerStatuses", []) or []:
+        if status.get("name") == container:
+            return to_kst(((status.get("state") or {}).get("running") or {}).get("startedAt"))
+    return None
+
+
 def read_rotated_logs(names: list[str], read: Callable[[str], bytes], since: datetime) -> tuple[list[str], list[str]]:
     """Read rotated files newest first until one starts before ``since``.
 
@@ -484,8 +526,11 @@ class Kube:
 
         ``kubectl logs`` only returns the container's current log file, so
         once the kubelet rotates it (``containerLogMaxSize``, 10 MiB by
-        default) the morning of a busy day is gone from it. The rotated files
-        are read through the node's kubelet (``nodes/proxy``, read-only).
+        default) the morning of a busy day is gone from it. When the head of
+        the current file shows that happened after ``since``, the rotated
+        files are read through the node's kubelet (``nodes/proxy``). An
+        account without ``nodes/proxy`` then gets a warning that says from
+        what time the count starts; on other days it never needs it.
         """
 
         meta = pod["metadata"]
@@ -493,15 +538,27 @@ class Kube:
             or pod["spec"]["containers"][0]["name"]
         notes: list[tuple[str, str]] = []
         rotated: list[str] = []
-        base = (f"/api/v1/nodes/{pod['spec'].get('nodeName')}/proxy/logs/pods/"
-                f"{meta['namespace']}_{meta['name']}_{meta['uid']}/{container}/")
         try:
-            names = rotated_log_files(self.raw_bytes(base).decode(errors="replace"), since)
-            rotated, read = read_rotated_logs(names, lambda name: self.raw_bytes(base + name), since)
-            if read:
-                notes.append((INFO, f"{meta['name']}: also read rotated log {', '.join(read)}"))
-        except Exception as error:
-            notes.append((WARN, f"{meta['name']}: rotated logs unreadable, counting only the current file: {str(error)[:160]}"))
+            head = self._run(
+                ["-n", meta["namespace"], "logs", meta["name"], "-c", container, "--timestamps",
+                 f"--limit-bytes={LOG_HEAD_BYTES}"],
+            )
+            first_line = next(iter(head.splitlines()), None)
+        except Exception:
+            first_line = None
+        if not current_log_covers(first_line, since, container_started(pod, container)):
+            first = _kubelet_line(first_line) if first_line else None
+            begins = f" (current file begins {first.at:%m-%d %H:%M:%S})" if first else ""
+            base = (f"/api/v1/nodes/{pod['spec'].get('nodeName')}/proxy/logs/pods/"
+                    f"{meta['namespace']}_{meta['name']}_{meta['uid']}/{container}/")
+            try:
+                names = rotated_log_files(self.raw_bytes(base).decode(errors="replace"), since)
+                rotated, read = read_rotated_logs(names, lambda name: self.raw_bytes(base + name), since)
+                if read:
+                    notes.append((INFO, f"{meta['name']}: also read rotated log {', '.join(read)}"))
+            except Exception as error:
+                notes.append((WARN, f"{meta['name']}: rotated logs unreadable, counting only the current file"
+                                    f"{begins}: {str(error)[:160]}"))
         current = self._run(
             [
                 "-n", meta["namespace"], "logs", meta["name"], "-c", container, "--timestamps",

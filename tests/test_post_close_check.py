@@ -297,6 +297,82 @@ def test_session_coverage_counts_the_rotated_file_too():
     assert summary["session_minutes_with_reads"] == 390
 
 
+
+# --- does the current log file reach back to the start of the day? ---------
+
+MIDNIGHT = datetime(2026, 11, 20, tzinfo=KST)
+
+
+def test_current_file_that_begins_before_the_day_covers_it():
+    assert pc.current_log_covers(_line("08:00:00", "x").replace("2026-11-20", "2026-11-19"), MIDNIGHT, None)
+
+
+def test_current_file_of_a_container_started_that_day_covers_it():
+    started = datetime(2026, 11, 20, 8, 59, 50, tzinfo=KST)
+    assert pc.current_log_covers(_line("09:00:01", "boot"), MIDNIGHT, started)
+
+
+def test_current_file_opened_by_a_rotation_that_day_does_not_cover_it():
+    # 11/27: the watcher ran since 11/16 and the kubelet rotated its log at 13:03.
+    started = datetime(2026, 11, 16, 20, 0, tzinfo=KST)
+    assert not pc.current_log_covers(_line("13:03:03", "x"), MIDNIGHT, started)
+
+
+def test_empty_or_unreadable_head_does_not_cover_the_day():
+    assert not pc.current_log_covers(None, MIDNIGHT, None)
+    assert not pc.current_log_covers("not a log line", MIDNIGHT, None)
+
+
+def _pod(started="2026-11-16T11:00:00Z"):
+    return {
+        "metadata": {"name": "w-1", "namespace": "tools", "uid": "u1", "annotations": {}},
+        "spec": {"nodeName": "n1", "containers": [{"name": "watcher"}]},
+        "status": {"containerStatuses": [{"name": "watcher", "state": {"running": {"startedAt": started}}}]},
+    }
+
+
+class _FakeKube(pc.Kube):
+    """``kubectl`` answers for ``pod_logs``: the head and tail of the current file, and nodes/proxy."""
+
+    def __init__(self, head, rotated=None):
+        super().__init__("kubectl", "tools")
+        self.head, self.rotated, self.raw_paths = head, rotated, []
+
+    def _run(self, args, timeout=120):
+        if any(a.startswith("--limit-bytes=") for a in args):
+            return self.head
+        return self.head + "\n" + _line("15:30:00", "last")
+
+    def raw_bytes(self, path):
+        self.raw_paths.append(path)
+        if self.rotated is None:
+            raise RuntimeError('nodes "n1" is forbidden: cannot get resource "nodes/proxy"')
+        if path.endswith("/"):
+            return b'<a href="0.log.20261120-130303">x</a>'
+        return self.rotated.encode()
+
+
+def test_pod_logs_skip_nodes_proxy_when_the_current_file_covers_the_day():
+    kube = _FakeKube(head=_line("23:00:00", "x").replace("2026-11-20", "2026-11-19"))
+    lines, notes = kube.pod_logs(_pod(), MIDNIGHT)
+    assert kube.raw_paths == [] and notes == []
+    assert len(lines) == 2
+
+
+def test_pod_logs_without_nodes_proxy_warn_from_what_time_they_count():
+    kube = _FakeKube(head=_line("13:03:03", "x"))
+    _, notes = kube.pod_logs(_pod(), MIDNIGHT)
+    assert [grade for grade, _ in notes] == [pc.WARN]
+    assert "current file begins 11-20 13:03:03" in notes[0][1] and "nodes/proxy" in notes[0][1]
+
+
+def test_pod_logs_with_nodes_proxy_still_read_the_rotated_file():
+    kube = _FakeKube(head=_line("13:03:03", "x"), rotated=_cri("09:00:00", "morning"))
+    lines, notes = kube.pod_logs(_pod(), MIDNIGHT)
+    assert notes == [(pc.INFO, "w-1: also read rotated log 0.log.20261120-130303")]
+    assert lines[0].endswith(" morning")
+
+
 # --- ingress, ledger, agents, verdict ---------------------------------------
 
 
