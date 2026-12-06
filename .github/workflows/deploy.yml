@@ -1,0 +1,183 @@
+# Test, build and (after the owner approves) deploy the trading image.
+#
+# - test and build run on GitHub-hosted runners with no secrets.
+# - deploy runs on the self-hosted `agent-trader-deploy` runner (ephemeral pods
+#   in the owner's cluster) and only for main. It waits for a reviewer on the
+#   `production` environment, then: market-hours guard -> lineage check ->
+#   push the image under an immutable sha tag -> roll MCP, watcher, CronJobs
+#   one by one -> roll everything back if a step fails.
+# - The registry and namespace details come from the cluster (the live
+#   workload's image) and from runner-side settings, not from this file. Logs
+#   of this public repository are public: steps print workload names and
+#   digests only, and mask the registry host.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Workloads to move to the new image (all = MCP, watcher and its CronJobs)"
+        type: choice
+        options: [all, mcp]
+        default: all
+      force:
+        description: "MCP only: deploy inside the 08:30-16:10 KST trading-day window. Never restarts the watcher."
+        type: boolean
+        default: false
+      push_only:
+        description: "Push the image to the registry and change nothing in the cluster"
+        type: boolean
+        default: false
+      skip_lineage_check:
+        description: "Deploy even if a live image was built from a commit missing from this commit's history (that would roll it back)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.layout.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build linux/amd64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          no-cache: true
+          provenance: false
+          sbom: false
+          push: false
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          outputs: |
+            type=oci,dest=${{ runner.temp }}/image,tar=false
+            type=docker,name=kiwoom-mcp:smoke
+      - name: Smoke-test the image (no network, dummy keys)
+        run: >-
+          docker run --rm --network none
+          -v "$GITHUB_WORKSPACE/.github/scripts/image_smoke.py:/smoke.py:ro"
+          kiwoom-mcp:smoke python /smoke.py
+      - name: Read the manifest digest
+        id: layout
+        run: |
+          set -euo pipefail
+          index="$RUNNER_TEMP/image/index.json"
+          [[ $(jq '.manifests | length' "$index") == 1 ]] || { echo "::error::expected one manifest"; exit 1; }
+          [[ $(jq -r '.manifests[0].mediaType' "$index") == application/vnd.oci.image.manifest.v1+json ]] \
+            || { echo "::error::expected a single-platform image manifest"; exit 1; }
+          digest=$(jq -r '.manifests[0].digest' "$index")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image ${GITHUB_SHA} -> $digest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-oci
+          path: ${{ runner.temp }}/image
+          retention-days: 7
+          compression-level: 0 # layers are already gzip
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: agent-trader-deploy
+    environment: production
+    timeout-minutes: 40
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    env:
+      TARGETS: ${{ inputs.targets || 'all' }}
+      FORCE: ${{ inputs.force && 'true' || 'false' }}
+      PUSH_ONLY: ${{ inputs.push_only && 'true' || 'false' }}
+      SKIP_LINEAGE: ${{ inputs.skip_lineage_check && 'true' || 'false' }}
+      BUILD_DIGEST: ${{ needs.build.outputs.digest }}
+      KUBECTL_VERSION: v1.30.14
+      KUBECTL_SHA256: 7ccac981ece0098284d8961973295f5124d78eab7b89ba5023f35591baa16271
+      CRANE_VERSION: v0.22.1
+      CRANE_TGZ_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the lineage check needs history
+      - name: Market-hours guard
+        if: env.PUSH_ONLY != 'true'
+        run: |
+          args=(--targets "$TARGETS")
+          [[ $FORCE == true ]] && args+=(--force)
+          python3 .github/scripts/deploy_guard.py "${args[@]}"
+      - name: Install kubectl and crane (pinned checksums)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"; mkdir -p "$bin"
+          curl -fsSL -o "$bin/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          echo "${KUBECTL_SHA256}  $bin/kubectl" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/gcr.tgz" \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "${CRANE_TGZ_SHA256}  $RUNNER_TEMP/gcr.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gcr.tgz" -C "$bin" crane
+          chmod +x "$bin/kubectl" "$bin/crane"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Resolve the image repository from the live workload
+        run: |
+          set -euo pipefail
+          live=$(kubectl -n tools get deployment/kiwoom-mcp -o jsonpath='{.spec.template.spec.containers[0].image}')
+          [[ $live == */*@sha256:* ]] || { echo "::error::live image is not pinned by digest"; exit 1; }
+          repo=${live%@*}
+          host=${repo%%/*}
+          echo "::add-mask::$host"
+          push_host=${REGISTRY_PUSH_HOST:-$host}
+          echo "::add-mask::$push_host"
+          echo "IMAGE_REPO=$repo" >> "$GITHUB_ENV"
+          echo "PUSH_REPO=$push_host/${repo#*/}" >> "$GITHUB_ENV"
+          flags=""; [[ ${REGISTRY_INSECURE:-false} == true ]] && flags="--insecure"
+          echo "CRANE_FLAGS=$flags" >> "$GITHUB_ENV"
+          if [[ $push_host != "$host" ]]; then
+            # Same credentials under the push endpoint's name; lives in this pod only.
+            cfg="$RUNNER_TEMP/registry"; mkdir -m 700 "$cfg"
+            jq --arg to "$push_host" --arg from "$host" '.auths[$to] = .auths[$from]' \
+              "$DOCKER_CONFIG/config.json" > "$cfg/config.json"
+            echo "DOCKER_CONFIG=$cfg" >> "$GITHUB_ENV"
+          fi
+      - name: Refuse to roll back commits that main does not contain
+        if: env.PUSH_ONLY != 'true'
+        run: .github/scripts/check_lineage.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-oci
+          path: ${{ runner.temp }}/image
+      - name: Push the image under its immutable sha tag
+        run: |
+          set -euo pipefail
+          tag="${PUSH_REPO}:sha-${GITHUB_SHA}"
+          if existing=$(crane digest ${CRANE_FLAGS:+"$CRANE_FLAGS"} "$tag" 2>/dev/null); then
+            [[ $existing == "$BUILD_DIGEST" ]] \
+              || { echo "::error::sha-${GITHUB_SHA} already points at $existing; sha tags are never moved"; exit 1; }
+            echo "sha-${GITHUB_SHA} already pushed"
+          else
+            crane push ${CRANE_FLAGS:+"$CRANE_FLAGS"} "$RUNNER_TEMP/image" "$tag"
+          fi
+          pushed=$(crane digest ${CRANE_FLAGS:+"$CRANE_FLAGS"} "$tag")
+          [[ $pushed == "$BUILD_DIGEST" ]] \
+            || { echo "::error::registry has $pushed but the build produced $BUILD_DIGEST"; exit 1; }
+          echo "pushed sha-${GITHUB_SHA} = $pushed"
+      - name: Deploy, verify, roll back on failure
+        if: env.PUSH_ONLY != 'true'
+        run: NEW_IMAGE="${IMAGE_REPO}@${BUILD_DIGEST}" .github/scripts/deploy_rollout.sh

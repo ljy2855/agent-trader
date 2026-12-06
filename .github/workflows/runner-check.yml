@@ -1,0 +1,58 @@
+# Read-only health check of the self-hosted deploy runner. Manual only.
+# Shows that a job lands on the runner, what the runner's identity may and may
+# not do in the cluster, and which networks it can reach. Changes nothing.
+name: runner-check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: agent-trader-deploy
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tools the deploy job relies on
+        run: |
+          python3 --version
+          python3 -c 'from zoneinfo import ZoneInfo; ZoneInfo("Asia/Seoul"); print("tz database ok")'
+          jq --version; git --version; curl --version | head -1
+          python3 .github/scripts/deploy_guard.py --targets all || echo "(guard would refuse a deploy right now)"
+      - name: Kubernetes access (read-only)
+        run: |
+          set -uo pipefail
+          sa=/var/run/secrets/kubernetes.io/serviceaccount
+          api() {  # prints the HTTP status, keeps the body
+            curl -sS -o "$RUNNER_TEMP/body.json" -w '%{http_code}' --max-time 10 \
+              --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" \
+              "https://kubernetes.default.svc$1"
+          }
+          for d in kiwoom-mcp kiwoom-watcher; do
+            code=$(api "/apis/apps/v1/namespaces/tools/deployments/$d")
+            echo "get deployment $d: HTTP $code $(jq -c '{replicas: .spec.replicas, ready: .status.readyReplicas}' "$RUNNER_TEMP/body.json" 2>/dev/null)"
+          done
+          code=$(api "/api/v1/namespaces/tools/services/kiwoom-watcher:status/proxy/health")
+          echo "watcher /health via API proxy: HTTP $code $(cat "$RUNNER_TEMP/body.json")"
+          echo "expected to be forbidden (403):"
+          for path in /api/v1/namespaces/tools/secrets /api/v1/namespaces/tools/pods \
+                      /apis/apps/v1/namespaces/tools/deployments /api/v1/namespaces/arc-runners/secrets \
+                      /apis/apps/v1/namespaces/kube-system/deployments /api/v1/nodes; do
+            echo "  $path: HTTP $(api "$path")"
+          done
+          rm -f "$RUNNER_TEMP/body.json"
+      - name: Network reach
+        run: |
+          set -uo pipefail
+          probe() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$1" || true; }
+          echo "github api: HTTP $(probe https://api.github.com/zen)"
+          echo "expected to be blocked (000 = no connection):"
+          echo "  watcher pod via service DNS: $(probe http://kiwoom-watcher.tools.svc.cluster.local:8001/health)"
+          echo "  mcp pod via service DNS: $(probe http://kiwoom-mcp.tools.svc.cluster.local:8000/)"
+          echo "::add-mask::${REGISTRY_PUSH_HOST%%:*}"
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${REGISTRY_PUSH_HOST:?}/v2/" || true)
+          echo "registry /v2/ (expect 401 = reachable, auth required): HTTP $code"

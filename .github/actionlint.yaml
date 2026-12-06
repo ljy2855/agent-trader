@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # ARC runner scale set in the owner's cluster (deploy.yml, runner-check.yml)
+  labels:
+    - agent-trader-deploy

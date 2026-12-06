@@ -1,0 +1,77 @@
+"""The deploy job's market-hours guard (.github/scripts/deploy_guard.py)."""
+
+from __future__ import annotations
+
+import importlib.util
+from datetime import datetime, time
+from pathlib import Path
+
+import pytest
+
+from src.services import krx_calendar
+
+_PATH = Path(__file__).resolve().parents[1] / ".github" / "scripts" / "deploy_guard.py"
+_spec = importlib.util.spec_from_file_location("deploy_guard", _PATH)
+guard = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(guard)
+
+TRADING_DAY = "2026-12-07"  # Monday, verified trading day
+HOLIDAY = "2026-12-25"
+SATURDAY = "2026-12-05"
+
+
+def allowed(stamp: str, targets: str = "all", force: bool = False) -> bool:
+    return guard.verdict(datetime.fromisoformat(f"{stamp}+09:00"), targets, force)[0]
+
+
+@pytest.mark.parametrize(
+    "clock, expected",
+    [
+        ("08:29", True),
+        ("08:30", False),
+        ("12:00", False),
+        ("15:30", False),
+        ("16:09", False),
+        ("16:10", True),
+        ("23:00", True),
+    ],
+)
+def test_trading_day_window_is_0830_to_1610(clock: str, expected: bool) -> None:
+    assert allowed(f"{TRADING_DAY}T{clock}") is expected
+
+
+@pytest.mark.parametrize("day", [SATURDAY, HOLIDAY])
+def test_closed_days_are_open_for_deploys(day: str) -> None:
+    assert allowed(f"{day}T11:00")
+
+
+def test_force_lets_only_an_mcp_deploy_through() -> None:
+    assert allowed(f"{TRADING_DAY}T11:00", targets="mcp", force=True)
+    assert not allowed(f"{TRADING_DAY}T11:00", targets="all", force=True)
+    assert not allowed(f"{TRADING_DAY}T11:00", targets="watcher", force=True)
+    assert not allowed(f"{TRADING_DAY}T11:00", targets="mcp", force=False)
+
+
+def test_late_special_session_extends_the_window(monkeypatch) -> None:
+    day = datetime.fromisoformat(f"{TRADING_DAY}T00:00").date()
+    monkeypatch.setitem(
+        krx_calendar.KRX_SPECIAL_SESSIONS,
+        day,
+        krx_calendar.KrxSessionHours(time(10, 0), time(16, 30), "test late session"),
+    )
+    assert not allowed(f"{TRADING_DAY}T16:40")
+    assert allowed(f"{TRADING_DAY}T17:10")
+
+
+def test_uncertain_weekday_uses_the_widest_window(monkeypatch) -> None:
+    day = datetime.fromisoformat(f"{TRADING_DAY}T00:00").date()
+    monkeypatch.setitem(krx_calendar.KRX_UNCERTAIN_SESSION_DATES, day, "test uncertain")
+    assert not allowed(f"{TRADING_DAY}T08:10")
+    assert not allowed(f"{TRADING_DAY}T16:50")
+    assert allowed(f"{TRADING_DAY}T17:00")
+
+
+def test_cli_exit_codes() -> None:
+    assert guard.main(["--targets", "all", "--at", f"{TRADING_DAY}T10:00+09:00"]) == guard.REFUSED
+    assert guard.main(["--targets", "all", "--at", f"{SATURDAY}T10:00+09:00"]) == 0
+    assert guard.main(["--targets", "mcp", "--force", "--at", f"{TRADING_DAY}T10:00+09:00"]) == 0
