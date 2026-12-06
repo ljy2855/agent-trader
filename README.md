@@ -209,6 +209,7 @@ ETF의 시장 하락 손실을 감수하는 장기 배분 방식이며 특정 �
 | `KIWOOM_ALLOW_DIRECT_LIVE_ORDERS`                                            | MCP server               | `false`                            | live 주문 도구 허용                           |
 | `KIWOOM_HTTP_HOST`, `KIWOOM_HTTP_PORT`                                       | `main_http.py`           | `0.0.0.0`, `8000`                  | HTTP 바인딩                                |
 | `KIWOOM_BACKGROUND_AUTO_START`, `…_EXECUTE_ORDERS`, `…_CONFIRM_LIVE_TRADING` | `main_http.py`           | `false`                            | 예전 in-process 엔진 (watcher 사용 시 off)     |
+| `MCP_DEBUG_LOG`                                                              | `main_http.py`           | `false`                            | `/mcp` 요청마다 진단 한 줄(세션·id·도구·종료 사유·시간)과 SDK DEBUG 로그. 본문·계좌 값은 남기지 않음 (`src/mcp_debug_log.py`) |
 | `KIWOOM_LIVE_CONFIRM`                                                        | watcher                  | –                                  | live 주문 확인 키                            |
 | `KIWOOM_WATCHER_STATUS_PORT`, `KIWOOM_WATCHER_STATUS_HOST`                   | watcher                  | `0`(off), `0.0.0.0`                | status server                           |
 | `MULTICA_PROJECT`                                                            | watcher, dashboard, 스크립트 | –                                  | agent dispatch용 Multica project         |
