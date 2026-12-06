@@ -104,6 +104,8 @@ for i in "${!ORDER[@]}"; do
     python3 "$HERE/deploy_guard.py" --targets watcher || fail "market-hours guard refused the watcher restart"
   fi
   echo "::group::$t"
+  # Kept in the log: the digest to go back to if this deploy later proves bad.
+  echo "$t: ${PREVIOUS[i]##*@} -> ${NEW_IMAGE##*@}"
   kubectl -n "$NS" set image "$t" "*=$NEW_IMAGE"
   CHANGED+=("$i")
   if [[ $t == deployment/* ]]; then
