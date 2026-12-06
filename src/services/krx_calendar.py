@@ -32,7 +32,7 @@ SESSION_UNCERTAIN = "uncertain"
 
 # A year is added only after its weekday holidays, year-end closure and
 # announced special sessions have passed the documented annual review.
-SUPPORTED_KRX_CALENDAR_YEARS = frozenset({2026})
+SUPPORTED_KRX_CALENDAR_YEARS = frozenset({2026, 2027})
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +113,9 @@ KRX_WEEKDAY_HOLIDAYS: dict[date, str] = {
     date(2026, 5, 5): "어린이날",
     date(2026, 5, 25): "부처님오신날 대체공휴일",
     date(2026, 6, 3): "제9회 전국동시지방선거",
+    # Constitution Day became a public holiday again in 2026 (공휴일법 개정);
+    # KRX announced the closure on 2026-05-20, with the June 3 election day.
+    date(2026, 7, 17): "제헌절",
     date(2026, 8, 17): "광복절 대체공휴일",
     date(2026, 9, 24): "추석 연휴",
     date(2026, 9, 25): "추석",
@@ -120,6 +123,27 @@ KRX_WEEKDAY_HOLIDAYS: dict[date, str] = {
     date(2026, 10, 9): "한글날",
     date(2026, 12, 25): "기독탄신일",
     date(2026, 12, 31): "연말 휴장일",
+    # 2027 public and substitute holidays on weekdays, from the government's
+    # 「2027년 월력요항」 (우주항공청, 2026-06-29), plus the KRX year-end
+    # closure. 설날 is Sunday 2/7, so 2/8 is the holiday's last day and 2/9 its
+    # substitute. 노동절 (Sat 5/1) and 제헌절 (Sat 7/17) are public holidays
+    # from 2026 and get Monday substitutes. 현충일 (Sun 6/6) has none.
+    date(2027, 1, 1): "신정",
+    date(2027, 2, 8): "설날 연휴",
+    date(2027, 2, 9): "설날 대체공휴일",
+    date(2027, 3, 1): "삼일절",
+    date(2027, 5, 3): "노동절 대체공휴일",
+    date(2027, 5, 5): "어린이날",
+    date(2027, 5, 13): "부처님오신날",
+    date(2027, 7, 19): "제헌절 대체공휴일",
+    date(2027, 8, 16): "광복절 대체공휴일",
+    date(2027, 9, 14): "추석 연휴",
+    date(2027, 9, 15): "추석",
+    date(2027, 9, 16): "추석 연휴",
+    date(2027, 10, 4): "개천절 대체공휴일",
+    date(2027, 10, 11): "한글날 대체공휴일",
+    date(2027, 12, 27): "기독탄신일 대체공휴일",
+    date(2027, 12, 31): "연말 휴장일",
 }
 
 # Confirmed departures from the normal 09:00-15:30 regular session.
@@ -144,7 +168,12 @@ KRX_SPECIAL_SESSIONS: dict[date, KrxSessionHours] = {
 # An uncertain day has no session hours, so the watcher runs its protective
 # cycle around the clock on one. A date left here past its announcement costs
 # a day of polling a shut market, not just blocked buys.
-KRX_UNCERTAIN_SESSION_DATES: dict[date, str] = {}
+KRX_UNCERTAIN_SESSION_DATES: dict[date, str] = {
+    # The first session of a year has opened an hour late for the opening
+    # ceremony (2026-01-02: 10:00), but KRX has not yet announced 2027's.
+    # Move this to KRX_SPECIAL_SESSIONS, or drop it, once it does.
+    date(2027, 1, 4): "2027년 첫 거래일 — 개장 시각 KRX 공지 대기",
+}
 
 
 def market_holiday_name(day: date | datetime) -> str | None:

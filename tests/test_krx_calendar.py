@@ -80,13 +80,96 @@ def test_2026_year_end_closure_is_explicit():
     assert not is_krx_trading_day(date(2026, 12, 31))
 
 
-def test_supported_years_are_explicit_and_unsupported_weekday_is_uncertain():
-    assert SUPPORTED_KRX_CALENDAR_YEARS == frozenset({2026})
+def test_2026_constitution_day_was_closed():
+    """Back as a public holiday in 2026; KRX closed on Friday 2026-07-17."""
 
-    day = date(2027, 1, 4)  # Monday, but no reviewed 2027 KRX calendar.
+    assert market_holiday_name(date(2026, 7, 17)) == "제헌절"
+    assert not is_krx_trading_day(date(2026, 7, 17))
+    assert is_krx_trading_day(date(2026, 7, 16))
+
+
+# The weekday closures of 「2027년 월력요항」 (우주항공청, 2026-06-29) and the
+# KRX year-end closure, written out independently of the calendar module.
+_OFFICIAL_2027_WEEKDAY_CLOSURES = {
+    date(2027, 1, 1),    # 신정 (금)
+    date(2027, 2, 8),    # 설날 연휴 (월) — 설날은 2/7(일)
+    date(2027, 2, 9),    # 설날 대체공휴일 (화)
+    date(2027, 3, 1),    # 삼일절 (월)
+    date(2027, 5, 3),    # 노동절 대체공휴일 (월) — 노동절은 5/1(토)
+    date(2027, 5, 5),    # 어린이날 (수)
+    date(2027, 5, 13),   # 부처님오신날 (목)
+    date(2027, 7, 19),   # 제헌절 대체공휴일 (월) — 제헌절은 7/17(토)
+    date(2027, 8, 16),   # 광복절 대체공휴일 (월)
+    date(2027, 9, 14),   # 추석 연휴 (화)
+    date(2027, 9, 15),   # 추석 (수)
+    date(2027, 9, 16),   # 추석 연휴 (목)
+    date(2027, 10, 4),   # 개천절 대체공휴일 (월)
+    date(2027, 10, 11),  # 한글날 대체공휴일 (월)
+    date(2027, 12, 27),  # 기독탄신일 대체공휴일 (월)
+    date(2027, 12, 31),  # KRX 연말 휴장일 (금)
+}
+
+
+def test_2027_weekday_closures_match_the_official_almanac():
+    listed = {d for d in krx_calendar.KRX_WEEKDAY_HOLIDAYS if d.year == 2027}
+
+    assert listed == _OFFICIAL_2027_WEEKDAY_CLOSURES
+    for day in listed:
+        assert day.weekday() < 5, day  # a weekend entry would be a typo
+        assert krx_day_status(day).state == "closed", day
+    assert market_holiday_name(date(2027, 2, 9)) == "설날 대체공휴일"
+    assert market_holiday_name(date(2027, 12, 31)) == "연말 휴장일"
+
+
+def test_2027_days_beside_the_closures_trade():
+    for day in (
+        date(2027, 1, 5),    # first day after the uncertain opening day
+        date(2027, 2, 5),    # Friday before the 설 weekend
+        date(2027, 2, 10),
+        date(2027, 5, 4),
+        date(2027, 6, 7),    # 현충일 is Sunday 6/6 and has no substitute
+        date(2027, 7, 16),
+        date(2027, 9, 13),
+        date(2027, 9, 17),
+        date(2027, 12, 30),  # last session of 2027
+    ):
+        assert is_krx_trading_day(day), day
+        assert is_krx_regular_session_open(
+            datetime.combine(day, time(10, 0), tzinfo=KST)
+        ), day
+
+
+def test_2027_first_session_waits_for_the_krx_opening_notice():
+    """2026-01-02 opened at 10:00; 2027's hours are not announced yet."""
+
+    status = krx_day_status(date(2027, 1, 4))
+    session = krx_regular_session_status(datetime(2027, 1, 4, 10, 0, tzinfo=KST))
+
+    assert status.state == DAY_UNCERTAIN
+    assert status.supported is True
+    assert "개장" in status.reason
+    assert session.state == SESSION_UNCERTAIN
+    assert not is_krx_regular_session_open(session.observed_at)
+    # 12/31 and 1/1 are closed and 1/2-1/3 is a weekend: the next open is
+    # 1/4, flagged as uncertain rather than skipped.
+    assert krx_calendar.next_regular_session_open(
+        datetime(2026, 12, 30, 16, 0, tzinfo=KST)
+    ) == (datetime(2027, 1, 4, 9, 0, tzinfo=KST), True)
+
+
+def test_past_2027_there_is_no_next_open():
+    assert krx_calendar.next_regular_session_open(
+        datetime(2027, 12, 30, 16, 0, tzinfo=KST)
+    ) is None
+
+
+def test_supported_years_are_explicit_and_unsupported_weekday_is_uncertain():
+    assert SUPPORTED_KRX_CALENDAR_YEARS == frozenset({2026, 2027})
+
+    day = date(2028, 1, 3)  # Monday, but no reviewed 2028 KRX calendar.
     status = krx_day_status(day)
     session = krx_regular_session_status(
-        datetime(2027, 1, 4, 10, 0, tzinfo=KST)
+        datetime(2028, 1, 3, 10, 0, tzinfo=KST)
     )
 
     assert status.state == DAY_UNCERTAIN
@@ -161,7 +244,7 @@ def test_calendar_uncertainty_keeps_protective_cycles_alive_but_not_open():
         notifier=StubNotifier(),  # type: ignore[arg-type]
         ledger=OrderLedger(None),
     )
-    unsupported = datetime(2027, 1, 4, 10, 0, tzinfo=KST)
+    unsupported = datetime(2028, 1, 3, 10, 0, tzinfo=KST)
 
     assert watcher._is_market_open(unsupported) is False
     assert watcher._should_run_tick(unsupported) is True

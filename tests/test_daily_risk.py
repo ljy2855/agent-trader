@@ -914,7 +914,7 @@ def test_unsupported_year_never_becomes_an_implicit_trading_day(tmp_path):
     breaker = DailyEntryBreaker(
         DailyRiskLimits(),
         state_path=tmp_path / "daily_risk_state.json",
-        now=_at(2027, 1, 4),
+        now=_at(2028, 1, 3),
     )
 
     decision = breaker.check_new_entry()
@@ -925,7 +925,19 @@ def test_unsupported_year_never_becomes_an_implicit_trading_day(tmp_path):
     payload = breaker.to_dict()
     assert payload["calendar"]["state"] == "uncertain"
     assert payload["calendar"]["supported"] is False
-    assert payload["calendar"]["observed_at"] == _at(2027, 1, 4).isoformat()
+    assert payload["calendar"]["observed_at"] == _at(2028, 1, 3).isoformat()
+
+
+def test_reset_skips_the_uncertain_2027_opening_day():
+    """A 2026-12-30 latch resets on 1/5: 1/4 waits on KRX's opening notice."""
+
+    schedule = next_trading_day_status(date(2026, 12, 30))
+
+    assert schedule.resets_on == date(2027, 1, 5)
+    assert schedule.exact is False
+    assert schedule.uncertain_dates == (date(2027, 1, 4),)
+    assert should_reset(date(2026, 12, 30), date(2027, 1, 4)) is False
+    assert should_reset(date(2026, 12, 30), date(2027, 1, 5)) is True
 
 
 def test_year_boundary_without_calendar_preserves_latch_on_restart(tmp_path):
@@ -934,27 +946,27 @@ def test_year_boundary_without_calendar_preserves_latch_on_restart(tmp_path):
     latched = DailyEntryBreaker(
         limits,
         state_path=state_path,
-        now=_at(2026, 12, 30, 14),
+        now=_at(2027, 12, 30, 14),
     )
     latched.observe(
         read_account_daily_snapshot(
             {"daily_pl_krw": -60_000, "estimated_assets": 1_000_000}
         ),
-        now=_at(2026, 12, 30, 14),
+        now=_at(2027, 12, 30, 14),
     )
 
     assert latched.tripped is True
-    assert next_trading_day(date(2026, 12, 30)) is None
-    assert should_reset(date(2026, 12, 30), date(2027, 1, 4)) is False
+    assert next_trading_day(date(2027, 12, 30)) is None
+    assert should_reset(date(2027, 12, 30), date(2028, 1, 3)) is False
 
     restarted = DailyEntryBreaker(
         limits,
         state_path=state_path,
-        now=_at(2027, 1, 4),
+        now=_at(2028, 1, 3),
     )
     assert restarted.tripped is True
-    assert restarted.state.trading_day == "2026-12-30"
-    assert restarted.roll_day(_at(2027, 2, 1)) is False
+    assert restarted.state.trading_day == "2027-12-30"
+    assert restarted.roll_day(_at(2028, 2, 1)) is False
 
     payload = restarted.to_dict()
     assert payload["trip_code"] == BLOCK_DAILY_LOSS_KRW

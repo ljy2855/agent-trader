@@ -243,10 +243,18 @@ def test_next_open_follows_a_confirmed_late_open():
 
 
 def test_past_the_supported_calendar_there_is_no_next_open():
-    """2027 is not verified; inventing a date would be worse than none."""
+    """2028 is not verified; inventing a date would be worse than none."""
 
-    assert next_regular_session_open(_at("2026-12-31 16:00")) is None
-    assert market_session_overview(_at("2026-12-31 16:00"))["next_open"] is None
+    assert next_regular_session_open(_at("2027-12-31 16:00")) is None
+    assert market_session_overview(_at("2027-12-31 16:00"))["next_open"] is None
+
+
+def test_next_open_across_the_year_end_is_flagged_uncertain():
+    """2027's first session waits on KRX's opening-hours notice."""
+
+    overview = market_session_overview(_at("2026-12-31 16:00"))
+    assert overview["next_open"] == _at("2027-01-04 09:00").isoformat()
+    assert overview["next_open_uncertain"] is True
 
 
 # -- market context on the overview ------------------------------------------
