@@ -31,13 +31,22 @@ def allowed(stamp: str, targets: str = "all", force: bool = False) -> bool:
         ("08:30", False),
         ("12:00", False),
         ("15:30", False),
-        ("16:09", False),
-        ("16:10", True),
+        ("16:10", False),
+        ("16:30", False),  # the daily ops check reads the watcher's log of the day
+        ("17:29", False),
+        ("17:30", True),
         ("23:00", True),
     ],
 )
-def test_trading_day_window_is_0830_to_1610(clock: str, expected: bool) -> None:
+def test_trading_day_window_is_0830_to_1730(clock: str, expected: bool) -> None:
     assert allowed(f"{TRADING_DAY}T{clock}") is expected
+
+
+@pytest.mark.parametrize("clock, expected", [("16:30", False), ("17:29", False), ("17:30", True)])
+def test_watcher_recheck_uses_the_same_window(clock: str, expected: bool) -> None:
+    # deploy_rollout.sh runs `deploy_guard.py --targets watcher` right before the restart.
+    stamp = f"{TRADING_DAY}T{clock}+09:00"
+    assert (guard.main(["--targets", "watcher", "--at", stamp]) == 0) is expected
 
 
 @pytest.mark.parametrize("day", [SATURDAY, HOLIDAY])
@@ -45,30 +54,45 @@ def test_closed_days_are_open_for_deploys(day: str) -> None:
     assert allowed(f"{day}T11:00")
 
 
-def test_force_lets_only_an_mcp_deploy_through() -> None:
-    assert allowed(f"{TRADING_DAY}T11:00", targets="mcp", force=True)
-    assert not allowed(f"{TRADING_DAY}T11:00", targets="all", force=True)
-    assert not allowed(f"{TRADING_DAY}T11:00", targets="watcher", force=True)
-    assert not allowed(f"{TRADING_DAY}T11:00", targets="mcp", force=False)
+@pytest.mark.parametrize("clock", ["11:00", "17:00"])
+def test_force_lets_only_an_mcp_deploy_through(clock: str) -> None:
+    assert allowed(f"{TRADING_DAY}T{clock}", targets="mcp", force=True)
+    assert not allowed(f"{TRADING_DAY}T{clock}", targets="all", force=True)
+    assert not allowed(f"{TRADING_DAY}T{clock}", targets="watcher", force=True)
+    assert not allowed(f"{TRADING_DAY}T{clock}", targets="mcp", force=False)
 
 
-def test_late_special_session_extends_the_window(monkeypatch) -> None:
+def test_late_special_session_keeps_the_1730_end(monkeypatch) -> None:
     day = datetime.fromisoformat(f"{TRADING_DAY}T00:00").date()
     monkeypatch.setitem(
         krx_calendar.KRX_SPECIAL_SESSIONS,
         day,
         krx_calendar.KrxSessionHours(time(10, 0), time(16, 30), "test late session"),
     )
-    assert not allowed(f"{TRADING_DAY}T16:40")
-    assert allowed(f"{TRADING_DAY}T17:10")
+    assert not allowed(f"{TRADING_DAY}T08:30")
+    assert not allowed(f"{TRADING_DAY}T17:10")
+    assert not allowed(f"{TRADING_DAY}T17:29")
+    assert allowed(f"{TRADING_DAY}T17:30")
+
+
+def test_session_closing_after_1650_extends_the_window(monkeypatch) -> None:
+    day = datetime.fromisoformat(f"{TRADING_DAY}T00:00").date()
+    monkeypatch.setitem(
+        krx_calendar.KRX_SPECIAL_SESSIONS,
+        day,
+        krx_calendar.KrxSessionHours(time(10, 0), time(17, 0), "test later session"),
+    )
+    assert not allowed(f"{TRADING_DAY}T17:39")
+    assert allowed(f"{TRADING_DAY}T17:40")
 
 
 def test_uncertain_weekday_uses_the_widest_window(monkeypatch) -> None:
     day = datetime.fromisoformat(f"{TRADING_DAY}T00:00").date()
     monkeypatch.setitem(krx_calendar.KRX_UNCERTAIN_SESSION_DATES, day, "test uncertain")
-    assert not allowed(f"{TRADING_DAY}T08:10")
-    assert not allowed(f"{TRADING_DAY}T16:50")
-    assert allowed(f"{TRADING_DAY}T17:00")
+    assert allowed(f"{TRADING_DAY}T07:59")
+    assert not allowed(f"{TRADING_DAY}T08:00")
+    assert not allowed(f"{TRADING_DAY}T17:29")
+    assert allowed(f"{TRADING_DAY}T17:30")
 
 
 def test_cli_exit_codes() -> None:
