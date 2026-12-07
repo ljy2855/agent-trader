@@ -29,6 +29,10 @@ services' proxy, ``get/list`` nodes) is enough on most days. It has no
 the kubelet rotated a log after midnight, such an account counts only the
 current file and the check says from what time.
 
+Logs and the watcher's ``/state`` live only as long as the pod. When every
+pod started after the checked session (a deploy, a restart), the check says
+what it could not count (🟡) instead of grading the missing day as a fault.
+
 Kubelet log timestamps carry the node's offset; they are converted to KST.
 The watcher's own log text is UTC, ``/state`` and the ledger are KST.
 
@@ -356,6 +360,29 @@ def container_started(pod: dict[str, Any], container: str) -> datetime | None:
     return None
 
 
+def log_container(pod: dict[str, Any]) -> str:
+    """The container ``kubectl logs`` reads by default."""
+
+    return (pod["metadata"].get("annotations") or {}).get("kubectl.kubernetes.io/default-container") \
+        or pod["spec"]["containers"][0]["name"]
+
+
+def started_after_session(pods: list[dict[str, Any]], closes: datetime) -> datetime | None:
+    """When the logging containers started, if every one started at or after ``closes``.
+
+    ``kubectl logs`` reads only the running container's files, and a new pod
+    (a deploy) or a restarted container starts them empty. When all of them
+    started after the session, the session's lines are gone: the day cannot be
+    counted, which says nothing about how it went. ``None`` when any pod
+    started before the close or its start is unknown.
+    """
+
+    starts = [container_started(pod, log_container(pod)) for pod in pods]
+    if not starts or any(start is None or start < closes for start in starts):
+        return None
+    return min(starts)
+
+
 def read_rotated_logs(names: list[str], read: Callable[[str], bytes], since: datetime) -> tuple[list[str], list[str]]:
     """Read rotated files newest first until one starts before ``since``.
 
@@ -534,8 +561,7 @@ class Kube:
         """
 
         meta = pod["metadata"]
-        container = (meta.get("annotations") or {}).get("kubectl.kubernetes.io/default-container") \
-            or pod["spec"]["containers"][0]["name"]
+        container = log_container(pod)
         notes: list[tuple[str, str]] = []
         rotated: list[str] = []
         try:
@@ -603,10 +629,16 @@ def check_watcher(kube: Kube, report: Report, opens: datetime, closes: datetime)
         "in_flight", "agent_pause",
     )}
     started = to_kst(state.get("started_at"))
-    if started and opens <= started <= closes:
+    if started and opens <= started < closes:
         report.add(WARN, "watcher", f"watcher restarted during the session at {started:%H:%M:%S}")
     last_tick = to_kst(state.get("last_tick_at"))
-    if last_tick is None or last_tick.date() < report.day:
+    if started and started >= closes:
+        # /state lives in the process: one started after the session knows nothing of it.
+        report.add(WARN, "watcher", (
+            f"ticks of {report.day} not checked: the watcher started {started:%m-%d %H:%M:%S}, after that "
+            f"session (pod replaced or restarted), so /state has none of them (last tick since then {last_tick})"
+        ))
+    elif last_tick is None or last_tick.date() < report.day:
         report.add(ALERT, "watcher", f"no tick on {report.day} (last tick {last_tick})")
     elif last_tick.date() == report.day and last_tick < closes - timedelta(minutes=2):
         report.add(ALERT, "watcher", f"last tick {last_tick:%H:%M:%S} is before the close {closes:%H:%M}")
@@ -654,11 +686,19 @@ def check_watcher(kube: Kube, report: Report, opens: datetime, closes: datetime)
     report.data["watcher_log"] = summary
     coverage = summary["session_minutes_with_reads"]
     covered = coverage >= summary["session_minutes"] * 0.95
-    report.add(
-        OK if covered else ALERT, "watcher-log",
-        f"session minutes with Kiwoom reads {coverage}/{summary['session_minutes']}"
-        + ("" if covered or not lines else f" (that day's log starts {lines[0].at:%H:%M:%S})"),
-    )
+    restarted = None if covered else started_after_session(pods, closes)
+    if restarted:
+        report.add(WARN, "watcher-log", (
+            f"no log of {report.day}'s session: the watcher pod started {restarted:%m-%d %H:%M:%S}, after it "
+            "(pod replaced or restarted, not a fault). Not counted for the session: minutes with Kiwoom reads, "
+            "HTTP statuses and 429 retries, warnings and errors"
+        ))
+    else:
+        report.add(
+            OK if covered else ALERT, "watcher-log",
+            f"session minutes with Kiwoom reads {coverage}/{summary['session_minutes']}"
+            + ("" if covered or not lines else f" (that day's log starts {lines[0].at:%H:%M:%S})"),
+        )
     report.add(INFO, "watcher-log", f"HTTP {summary['http_status_counts']}")
     if summary["rate_limited"]:
         grade = WARN if summary["rate_limited_unrecovered"] else INFO
@@ -712,11 +752,18 @@ def _int(value: Any) -> int | None:
 
 
 def check_ingress(kube: Kube, report: Report, namespace: str, deployment: str) -> None:
-    lines = [line for line in day_log_lines(kube, report, "mcp", kube.pods(namespace, deployment))
-             if "kiwoom-mcp" in line.text]
+    pods = kube.pods(namespace, deployment)
+    lines = [line for line in day_log_lines(kube, report, "mcp", pods) if "kiwoom-mcp" in line.text]
     hits = empty_mcp_responses(lines)
     report.data["empty_mcp_responses"] = hits
-    report.add(WARN if hits else OK, "mcp", f"POST /mcp answered 200 with an empty body: {len(hits)} {hits}")
+    restarted = None if hits else started_after_session(pods, session_hours(report.day)[1])
+    if restarted:
+        report.add(WARN, "mcp", (
+            f"no ingress log of {report.day}'s session: the ingress pod started {restarted:%m-%d %H:%M:%S}, "
+            "after it (pod replaced or restarted). Not counted: POST /mcp answered 200 with an empty body"
+        ))
+    else:
+        report.add(WARN if hits else OK, "mcp", f"POST /mcp answered 200 with an empty body: {len(hits)} {hits}")
 
 
 # Runs on the agent host through ``ssh <host> python3 - <day> <project>``.
