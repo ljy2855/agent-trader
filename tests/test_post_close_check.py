@@ -373,6 +373,111 @@ def test_pod_logs_with_nodes_proxy_still_read_the_rotated_file():
     assert lines[0].endswith(" morning")
 
 
+# --- a pod started after the session has no log of it ----------------------
+
+CLOSES = datetime(2026, 11, 20, 15, 30, tzinfo=KST)
+
+
+def test_pods_all_started_after_the_close_say_when():
+    # 12/06 23:44 deploy, 12/04 checked afterwards: the new pod has none of that day.
+    pods = [_pod("2026-11-22T14:44:00Z"), _pod("2026-11-22T14:50:00Z")]
+    assert pc.started_after_session(pods, CLOSES) == datetime(2026, 11, 22, 23, 44, tzinfo=KST)
+
+
+def test_a_pod_started_before_the_close_or_of_unknown_start_is_not_a_restart_gap():
+    after = _pod("2026-11-22T14:44:00Z")
+    assert pc.started_after_session([_pod("2026-11-16T11:00:00Z"), after], CLOSES) is None
+    assert pc.started_after_session([_pod("2026-11-20T03:00:00Z")], CLOSES) is None  # 12:00, mid-session
+    unknown = _pod()
+    unknown["status"]["containerStatuses"][0]["state"] = {"waiting": {"reason": "ContainerCreating"}}
+    assert pc.started_after_session([unknown, after], CLOSES) is None
+    assert pc.started_after_session([], CLOSES) is None
+
+
+class _FakeWatcherKube(pc.Kube):
+    """``check_watcher``'s reads: watcher pods, ``/state``, ``/ledger`` and the pods' log lines."""
+
+    def __init__(self, pod_started, state_started, last_tick=None, lines=()):
+        super().__init__("kubectl", "tools")
+        self.pod = _pod(pod_started)
+        self.state = {"started_at": state_started, "last_tick_at": last_tick, "mode": "live", "execute_orders": True}
+        self.lines = list(lines)
+
+    def json(self, *args):
+        return {"items": [self.pod]}
+
+    def raw(self, service_port, path):
+        if path.startswith("/ledger"):
+            return {"storage_safety": {"state": "local"}, "unresolved_count": 0, "recent": []}
+        return self.state
+
+    def pod_logs(self, pod, since):
+        return self.lines, []
+
+
+def _watcher_findings(kube):
+    report = pc.Report(FRIDAY)
+    opens, closes = pc.session_hours(FRIDAY)
+    pc.check_watcher(kube, report, opens, closes)
+    return report
+
+
+def test_watcher_replaced_after_the_session_is_a_warning_that_says_what_was_not_counted():
+    kube = _FakeWatcherKube("2026-11-22T14:44:00Z", "2026-11-22T23:44:05+09:00",
+                            lines=[_line("23:00:00", "x").replace("2026-11-20", "2026-11-22")])
+    report = _watcher_findings(kube)
+    assert pc.ALERT not in [f.grade for f in report.findings]
+    assert report.verdict == "주의"
+    log = [f for f in report.findings if f.section == "watcher-log" and f.grade == pc.WARN]
+    assert len(log) == 1
+    assert "11-22 23:44:00" in log[0].text and "minutes with Kiwoom reads" in log[0].text
+    assert "429" in log[0].text and "errors" in log[0].text
+    ticks = [f for f in report.findings if f.text.startswith("ticks of 2026-11-20 not checked")]
+    assert [f.grade for f in ticks] == [pc.WARN] and "11-22 23:44:05" in ticks[0].text
+
+
+def test_watcher_that_ran_through_the_day_with_no_log_is_still_an_alert():
+    kube = _FakeWatcherKube("2026-11-16T11:00:00Z", "2026-11-16T20:00:00+09:00",
+                            last_tick="2026-11-19T15:29:00+09:00")
+    report = _watcher_findings(kube)
+    alerts = [f.text for f in report.findings if f.grade == pc.ALERT]
+    assert "no tick on 2026-11-20 (last tick 2026-11-19 15:29:00+09:00)" in alerts
+    assert "session minutes with Kiwoom reads 0/390" in alerts
+
+
+def test_watcher_restarted_mid_session_is_still_an_alert_for_the_missing_minutes():
+    lines = [_http(f"{hour}:{minute:02d}:10", "sect", 200) for hour in (12, 13, 14) for minute in range(60)]
+    kube = _FakeWatcherKube("2026-11-20T03:00:00Z", "2026-11-20T12:00:05+09:00",
+                            last_tick="2026-11-20T15:29:30+09:00", lines=lines)
+    report = _watcher_findings(kube)
+    grades = {f.text: f.grade for f in report.findings}
+    assert grades["watcher restarted during the session at 12:00:05"] == pc.WARN
+    assert grades["session minutes with Kiwoom reads 180/390 (that day's log starts 12:00:10)"] == pc.ALERT
+
+
+class _FakeIngressKube(pc.Kube):
+    def __init__(self, pod_started, lines=()):
+        super().__init__("kubectl", "tools")
+        self.pod, self.lines = _pod(pod_started), list(lines)
+
+    def pods(self, namespace, deployment):
+        return [self.pod]
+
+    def pod_logs(self, pod, since):
+        return self.lines, []
+
+
+def test_ingress_replaced_after_the_session_does_not_pass_as_zero_empty_responses():
+    report = pc.Report(FRIDAY)
+    pc.check_ingress(_FakeIngressKube("2026-11-22T14:44:00Z"), report, "edge", "ingress")
+    assert [(f.grade, f.text.split(":")[0]) for f in report.findings] == [
+        (pc.WARN, "no ingress log of 2026-11-20's session")]
+
+    report = pc.Report(FRIDAY)
+    pc.check_ingress(_FakeIngressKube("2026-11-16T11:00:00Z"), report, "edge", "ingress")
+    assert [f.grade for f in report.findings] == [pc.OK]
+
+
 # --- ingress, ledger, agents, verdict ---------------------------------------
 
 
