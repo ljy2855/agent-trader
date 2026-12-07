@@ -23,7 +23,7 @@ on:
         options: [all, mcp]
         default: all
       force:
-        description: "MCP only: deploy inside the 08:30-16:10 KST trading-day window. Never restarts the watcher."
+        description: "MCP only: deploy inside the 08:30-17:30 KST trading-day window. Never restarts the watcher."
         type: boolean
         default: false
       push_only:
