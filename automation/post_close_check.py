@@ -896,6 +896,28 @@ def grade_agent_host(report: Report, probe: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------
 
 
+def check_etf_shadow(report: Report, state_path: str) -> None:
+    """Summarise the paper ETF books (opt-in). Information only: never changes the verdict."""
+
+    from automation import etf_shadow_report as shadow
+
+    state = shadow.load_state(shadow.Path(state_path))
+    alarm = state["alarm"]
+    books = state["books"]
+    base = shadow.es.book_row(books["base"], state["as_of"])
+    parts = [f"{state['as_of']} 종가 기준 위험도 {shadow.es.LEVELS[alarm['level']]}, 고점 대비 {alarm['dd'] * 100:.2f}%",
+             f"현행 위험자산 {base['risk_weight'] * 100:.1f}%"]
+    for mode, book in books.items():
+        if mode != "base":
+            row = shadow.es.book_row(book, state["as_of"])
+            parts.append(f"{shadow.es.MODES[mode]} {row['risk_weight'] * 100:.1f}% "
+                         f"({(row['risk_weight'] - base['risk_weight']) * 100:+.1f}%p)")
+    if state["as_of"] < report.day.isoformat():
+        parts.append(f"모의 상태가 {report.day} 종가를 아직 반영하지 않음")
+    report.add(INFO, "etf-shadow", "모의 전용 — " + ", ".join(parts))
+    report.data["etf_shadow_report"] = shadow.render_report(state)
+
+
 def render(report: Report) -> str:
     lines = [f"# kiwoom post-close check {report.day} — {report.verdict}"]
     section = None
@@ -920,6 +942,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-session-reads", action="store_true",
                         help="fetch the dashboard even while the session is open")
     parser.add_argument("--json", help="also write the collected data and findings here")
+    parser.add_argument("--etf-shadow-state", default="",
+                        help="off by default: also print the paper ETF book's report from this state file "
+                             "(read only, see automation/etf_shadow_report.py)")
     args = parser.parse_args(argv)
 
     now = datetime.now(KST)
@@ -946,6 +971,8 @@ def main(argv: list[str] | None = None) -> int:
         steps.append(("mcp", lambda: check_ingress(kube, report, args.ingress_namespace, args.ingress_deployment)))
     if args.agent_host:
         steps.append(("agents", lambda: check_agent_host(report, args.agent_host, args.multica_project)))
+    if args.etf_shadow_state:
+        steps.append(("etf-shadow", lambda: check_etf_shadow(report, args.etf_shadow_state)))
 
     for name, step in steps:
         try:
@@ -954,6 +981,8 @@ def main(argv: list[str] | None = None) -> int:
             report.add(WARN, name, f"check failed: {type(error).__name__}: {str(error)[:200]}")
 
     print(render(report))
+    if report.data.get("etf_shadow_report"):
+        print("\n" + report.data["etf_shadow_report"])
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(
