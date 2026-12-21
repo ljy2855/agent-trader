@@ -579,3 +579,26 @@ def test_verdict_is_the_worst_grade():
     assert report.verdict == "주의"
     report.add(pc.ALERT, "s", "alert")
     assert report.verdict == "이상"
+
+
+def test_local_agent_host_runs_the_probe_without_ssh():
+    argv = pc.agent_host_command("local", date(2026, 12, 21), "proj")
+    assert argv == [sys.executable, "-", "2026-12-21", "proj"]
+    remote = pc.agent_host_command("agent-host", date(2026, 12, 21), "")
+    assert remote[0] == "ssh" and remote[-1] == "python3 - 2026-12-21 ''"
+
+
+def test_self_audit_alerts_on_a_forbidden_command(tmp_path):
+    rollout = tmp_path / "rollout-1.jsonl"
+    rollout.write_text(json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+        "type": "CommandExecution", "command": ["/bin/bash", "-lc", "kubectl -n tools delete pod x"]}}}) + "\n")
+    report = pc.Report(date(2026, 12, 21))
+    pc.check_rollout_audit(report, [str(tmp_path / "rollout-*.jsonl")])
+    assert report.verdict == "이상"
+    assert "kubectl delete pod" in report.findings[0].text
+
+
+def test_self_audit_without_a_rollout_is_not_a_pass(tmp_path):
+    report = pc.Report(date(2026, 12, 21))
+    pc.check_rollout_audit(report, [str(tmp_path / "missing-*.jsonl")])
+    assert report.verdict == "주의"
