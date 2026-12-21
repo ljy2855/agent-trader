@@ -9,6 +9,12 @@ known KRX closure it does nothing; otherwise it triggers the autopilot once.
 An uncertain calendar day counts as open — the session may still run, and the
 watcher keeps going on one too.
 
+The post-close ops check (16:30, with a 17:30 slot in the same CronJob) passes
+``--not-before-close-minutes 60``: on a regular day 16:30 is close + 60 and
+fires, the 17:30 slot then finds today's run and does nothing; on a day whose
+session closes late (the CSAT day, 16:30) the 16:30 slot is too early and the
+17:30 slot fires.
+
 Why not keep Multica's trigger and switch it off for the holiday: a schedule
 trigger that is re-enabled after missing a slot fires the missed run within
 seconds, even though the update reports a future ``next_run_at`` (checked on
@@ -34,13 +40,17 @@ import json
 import os
 import subprocess
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 # automation/ lands on sys.path[0], not the repo root — same shim as
 # daily_ops_digest.py so `src.services` is importable.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.services.krx_calendar import DAY_CLOSED, krx_day_status  # noqa: E402
+from src.services.krx_calendar import (  # noqa: E402
+    DAY_CLOSED,
+    KRX_SPECIAL_SESSIONS,
+    krx_day_status,
+)
 
 KST = timezone(timedelta(hours=9))
 MULTICA_BIN = os.environ.get("MULTICA_BIN", "multica")
@@ -51,6 +61,25 @@ def closure(day: date) -> str | None:
 
     status = krx_day_status(day)
     return status.reason if status.state == DAY_CLOSED else None
+
+
+REGULAR_CLOSE = time(15, 30)
+
+
+def session_close(day: date) -> datetime:
+    """When ``day``'s regular session closes (KST); 15:30 unless a special session says otherwise."""
+
+    special = KRX_SPECIAL_SESSIONS.get(day)
+    return datetime.combine(day, special.closes_at if special else REGULAR_CLOSE, KST)
+
+
+def too_early(now: datetime, minutes: int) -> datetime | None:
+    """The earliest allowed fire time when ``now`` is before close + ``minutes``, else None."""
+
+    if minutes <= 0:
+        return None
+    earliest = session_close(now.date()) + timedelta(minutes=minutes)
+    return earliest if now < earliest else None
 
 
 def _multica(*args: str) -> object:
@@ -87,12 +116,17 @@ def runs_on(autopilot_id: str, day: date) -> list[dict]:
     ]
 
 
-def fire(autopilot_id: str, day: date, *, dry_run: bool = False) -> str:
+def fire(autopilot_id: str, day: date, *, dry_run: bool = False,
+         not_before_close_minutes: int = 0, now: datetime | None = None) -> str:
     """Trigger the autopilot for ``day`` unless that would be wrong; say what happened."""
 
     why_closed = closure(day)
     if why_closed:
         return f"{day} KRX 휴장({why_closed}) — {autopilot_id} 발화 안 함"
+    earliest = too_early(now or datetime.now(KST), not_before_close_minutes)
+    if earliest is not None:
+        return (f"{day} {autopilot_id}: 마감 + {not_before_close_minutes}분({earliest:%H:%M}) 전 — "
+                "발화 안 함 (뒤 슬롯이 발화)")
     status = status_of(autopilot_id)
     if status != "active":
         return f"{day} {autopilot_id}: 상태 {status} — 발화 안 함 (수동 정지 존중)"
@@ -115,10 +149,16 @@ def main() -> int:
     ap.add_argument("--autopilot", required=True, help="발화할 autopilot id")
     ap.add_argument("--date", help="판정할 날짜 YYYY-MM-DD (기본 오늘, KST)")
     ap.add_argument("--dry-run", action="store_true", help="발화하지 않고 판정만 출력")
+    ap.add_argument(
+        "--not-before-close-minutes", type=int, default=0,
+        help=("그날 정규장 마감 + N분 전이면 발화하지 않는다(장후 점검: 60). "
+              "마감이 늦은 특별장 날은 같은 CronJob의 뒤 슬롯이 발화한다"),
+    )
     args = ap.parse_args()
     day = date.fromisoformat(args.date) if args.date else datetime.now(KST).date()
     try:
-        print(fire(args.autopilot, day, dry_run=args.dry_run))
+        print(fire(args.autopilot, day, dry_run=args.dry_run,
+                   not_before_close_minutes=args.not_before_close_minutes))
     except (RuntimeError, ValueError) as exc:
         print(f"{day} {args.autopilot}: 실패 — {exc}", file=sys.stderr)
         return 1

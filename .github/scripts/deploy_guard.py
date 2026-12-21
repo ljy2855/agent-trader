@@ -5,10 +5,12 @@ watcher restarts, because approval can come hours after the push. Trading days
 come from ``src/services/krx_calendar.py``, the same calendar the watcher uses.
 
 Window (KST) on a trading day: from 30 minutes before the open (08:30 at the
-latest) to 17:30, or to 40 minutes after the close if a special session ends
-after 16:50. The end is past the daily ops check at 16:30, which reads the
-watcher's log of the day: a watcher restart before it would leave that check
-with no log of the session. A weekday the calendar cannot vouch for
+latest) to two hours after the close, and never before 17:30: 17:30 on a
+regular day, 18:30 when a special session closes at 16:30. The end is past the
+post-close ops check, which starts an hour after the close (16:30 on a regular
+day, the 17:30 slot on a late-closing one) and reads the watcher's log of the
+day first: a watcher restart before it would leave that check with no log of
+the session. A weekday the calendar cannot vouch for
 (``uncertain``: an unsupported year or an unverified special session) is
 treated as a trading day with the widest window, 08:00-17:30.
 
@@ -32,7 +34,7 @@ from src.services import krx_calendar  # noqa: E402
 
 KST = timezone(timedelta(hours=9))
 DEFAULT_OPEN, DEFAULT_CLOSE = time(9, 0), time(15, 30)
-LEAD, TAIL = timedelta(minutes=30), timedelta(minutes=40)
+LEAD, TAIL = timedelta(minutes=30), timedelta(hours=2)
 LATEST_START, EARLIEST_END = time(8, 30), time(17, 30)
 UNCERTAIN_WINDOW = (time(8, 0), EARLIEST_END)
 REFUSED = 3

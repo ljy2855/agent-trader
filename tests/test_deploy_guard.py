@@ -62,7 +62,9 @@ def test_force_lets_only_an_mcp_deploy_through(clock: str) -> None:
     assert not allowed(f"{TRADING_DAY}T{clock}", targets="mcp", force=False)
 
 
-def test_late_special_session_keeps_the_1730_end(monkeypatch) -> None:
+def test_late_special_session_blocks_until_two_hours_after_its_close(monkeypatch) -> None:
+    # The CSAT day closes at 16:30; the post-close check fires from the 17:30
+    # slot then, so a deploy at 17:30 would restart the watcher under it.
     day = datetime.fromisoformat(f"{TRADING_DAY}T00:00").date()
     monkeypatch.setitem(
         krx_calendar.KRX_SPECIAL_SESSIONS,
@@ -70,20 +72,31 @@ def test_late_special_session_keeps_the_1730_end(monkeypatch) -> None:
         krx_calendar.KrxSessionHours(time(10, 0), time(16, 30), "test late session"),
     )
     assert not allowed(f"{TRADING_DAY}T08:30")
-    assert not allowed(f"{TRADING_DAY}T17:10")
-    assert not allowed(f"{TRADING_DAY}T17:29")
-    assert allowed(f"{TRADING_DAY}T17:30")
+    assert not allowed(f"{TRADING_DAY}T17:30")
+    assert not allowed(f"{TRADING_DAY}T18:29")
+    assert allowed(f"{TRADING_DAY}T18:30")
 
 
-def test_session_closing_after_1650_extends_the_window(monkeypatch) -> None:
+def test_session_closing_at_1700_blocks_until_1900(monkeypatch) -> None:
     day = datetime.fromisoformat(f"{TRADING_DAY}T00:00").date()
     monkeypatch.setitem(
         krx_calendar.KRX_SPECIAL_SESSIONS,
         day,
         krx_calendar.KrxSessionHours(time(10, 0), time(17, 0), "test later session"),
     )
-    assert not allowed(f"{TRADING_DAY}T17:39")
-    assert allowed(f"{TRADING_DAY}T17:40")
+    assert not allowed(f"{TRADING_DAY}T18:59")
+    assert allowed(f"{TRADING_DAY}T19:00")
+
+
+def test_early_closing_session_still_blocks_until_1730(monkeypatch) -> None:
+    day = datetime.fromisoformat(f"{TRADING_DAY}T00:00").date()
+    monkeypatch.setitem(
+        krx_calendar.KRX_SPECIAL_SESSIONS,
+        day,
+        krx_calendar.KrxSessionHours(time(9, 0), time(13, 0), "test short session"),
+    )
+    assert not allowed(f"{TRADING_DAY}T17:29")
+    assert allowed(f"{TRADING_DAY}T17:30")
 
 
 def test_uncertain_weekday_uses_the_widest_window(monkeypatch) -> None:

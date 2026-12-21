@@ -82,3 +82,43 @@ def test_a_paused_autopilot_is_not_fired(monkeypatch):
     monkeypatch.setattr(gate, "_multica", fake)
     assert "paused" in gate.fire("pre", date(2026, 10, 6))
     assert fake.triggered == []
+
+
+# --- --not-before-close-minutes (the post-close check's 16:30 / 17:30 slots) --
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+KST = timezone(timedelta(hours=9))
+
+
+def _at(y, m, d, hh, mm):
+    return datetime(y, m, d, hh, mm, tzinfo=KST)
+
+
+def test_regular_day_fires_at_1630_and_the_1730_slot_finds_the_run(monkeypatch):
+    fake = FakeMultica()
+    monkeypatch.setattr(gate, "_multica", fake)
+    day = date(2026, 12, 22)
+    msg = gate.fire("ap", day, not_before_close_minutes=60, now=_at(2026, 12, 22, 16, 30))
+    assert fake.triggered == ["ap"] and "발화" in msg
+
+    fake.runs = [{"triggered_at": "2026-12-22T07:30:05Z", "source": "manual"}]
+    msg = gate.fire("ap", day, not_before_close_minutes=60, now=_at(2026, 12, 22, 17, 30))
+    assert fake.triggered == ["ap"] and "이미 실행됨" in msg
+
+
+def test_late_closing_day_skips_1630_and_fires_at_1730(monkeypatch):
+    fake = FakeMultica()
+    monkeypatch.setattr(gate, "_multica", fake)
+    day = date(2026, 11, 19)  # CSAT day, close 16:30
+    msg = gate.fire("ap", day, not_before_close_minutes=60, now=_at(2026, 11, 19, 16, 30))
+    assert fake.triggered == [] and "17:30" in msg
+    gate.fire("ap", day, not_before_close_minutes=60, now=_at(2026, 11, 19, 17, 30))
+    assert fake.triggered == ["ap"]
+
+
+def test_without_the_option_the_close_is_not_consulted(monkeypatch):
+    fake = FakeMultica()
+    monkeypatch.setattr(gate, "_multica", fake)
+    gate.fire("ap", date(2026, 11, 19), now=_at(2026, 11, 19, 15, 40))
+    assert fake.triggered == ["ap"]
