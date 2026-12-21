@@ -43,6 +43,7 @@ env 값은 출력하지 않는다. 댓글·이슈에도 쓰지 않는다.
 - 이슈 본문(autopilot 프롬프트)에 `MODE=shadow`가 있으면 **병행 모드**다.
   `[개발 요청]` 이슈를 만들지 않고, 기록 댓글의 "handoff 후보"에만 적는다. 나머지는 같다.
 - **대상일은 이슈 제목 `[장후 점검] YYYY-MM-DD`의 날짜다.** 벽시계 날짜가 아니다.
+- 이 이슈에 프로젝트가 없으면(`multica issue get <키> --output json`의 `project_id`가 null) 먼저 `multica issue update <키> --project "$OPS_CHECK_PROJECT"`로 붙인다. 다음 점검과 Mac 봇이 이 프로젝트에서 기록을 찾는다.
 - 그날이 KRX 휴장이면 요약 댓글에 "휴장 — 점검 없음"과 태그만 남기고 끝낸다.
 - **빠진 거래일 보충**: `multica issue list --project "$OPS_CHECK_PROJECT" --sort created_at --direction desc --limit 30 --output json`으로 지난 점검 이슈를 본다.
   `CHECK_DONE` 댓글이 있는 마지막 날과 대상일 사이에 빠진 거래일이 있으면, 같은 run에서 그날도 `--date`로 점검한다.
