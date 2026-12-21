@@ -24,6 +24,8 @@ CRONJOBS=(
   cronjob/kiwoom-post-market-discord
   cronjob/kiwoom-live-journal
   cronjob/kiwoom-ops-digest
+  cronjob/kiwoom-post-close-autopilot
+  cronjob/kiwoom-post-close-discord
 )
 ROLLOUT_TIMEOUT="${ROLLOUT_TIMEOUT:-300s}"
 SETTLE_SECONDS="${SETTLE_SECONDS:-45}"
