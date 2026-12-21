@@ -7,7 +7,9 @@ showed. With ``MCP_DEBUG_LOG=1`` the server leaves, for every request to
 
 * one summary line (``mcp_http``): session, JSON-RPC id, method, tool, status,
   response type, bytes, SSE events and pings, whether a JSON-RPC response for
-  that id went out (and for which other id, if any), how the response ended
+  that id went out (and for which other id, if any — an error with a null id,
+  which the server sends when it cannot tell the request, e.g. a GET without a
+  session, is ``unmatched_error``, not another id), how the response ended
   (complete, client gone, never finished, exception, cancelled) and timing;
 * a warning the moment a second request with the same JSON-RPC id is in flight
   in one session — the SDK keys a request's response stream by that id alone,
@@ -319,6 +321,12 @@ def parse_client_message(body: bytes) -> RpcEnvelope:
     return RpcEnvelope("invalid")
 
 
+def _error_code(message: dict[str, Any]) -> Any:
+    error = message.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, int) else "?"
+
+
 @dataclass
 class ResponseSeen:
     """JSON-RPC traffic the server wrote back on one HTTP response."""
@@ -330,6 +338,10 @@ class ResponseSeen:
     tool_error: bool | None = None
     error_code: Any = None
     foreign_ids: list[str] = field(default_factory=list)
+    # error codes of JSON-RPC errors with a null/absent id: the server could not
+    # tell which request it was answering (no session, bad session, parse error),
+    # so they belong to no request, this one or another, and are not a crossing.
+    unmatched_errors: list[Any] = field(default_factory=list)
     unparsed: int = 0
 
     def record(self, message: Any, request_key: str | None) -> None:
@@ -337,12 +349,12 @@ class ResponseSeen:
             self.unparsed += 1
             return
         if "result" in message or "error" in message:
-            if request_key is not None and str(message.get("id")) == request_key:
+            if "error" in message and message.get("id") is None:
+                self.unmatched_errors.append(_error_code(message))
+            elif request_key is not None and str(message.get("id")) == request_key:
                 if "error" in message:
                     self.own_response = "error"
-                    error = message.get("error")
-                    code = error.get("code") if isinstance(error, dict) else None
-                    self.error_code = code if isinstance(code, int) else "?"
+                    self.error_code = _error_code(message)
                 else:
                     self.own_response = "result"
                     result = message.get("result")
@@ -683,6 +695,8 @@ class _McpExchange:
                 fields.append(f"rpc_error_code={seen.error_code}")
             if seen.foreign_ids:
                 fields.append(f"foreign_ids={','.join(seen.foreign_ids[:5])}")
+            if seen.unmatched_errors:
+                fields.append(f"unmatched_error={','.join(str(c) for c in seen.unmatched_errors[:5])}")
             if seen.unparsed:
                 fields.append(f"unparsed={seen.unparsed}")
             fields.append(f"end={end}")

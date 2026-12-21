@@ -423,6 +423,52 @@ def test_response_for_another_id_is_flagged(debug_caplog):
     assert "no_rpc_response,foreign_rpc_response" in text
 
 
+MISSING_SESSION = b'{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Bad Request: Missing session ID"}}'
+
+
+def _json_error_app(status, body):
+    async def app(scope, receive, send):
+        await _read_all(receive)
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"), (b"mcp-session-id", SID.encode())]})
+        await send({"type": "http.response.body", "body": body})
+    return app
+
+
+def test_sessionless_get_400_is_not_a_crossed_response(debug_caplog):
+    # what the SDK answers a standalone GET that carries no mcp-session-id (95 bytes, id null)
+    assert len(MISSING_SESSION) == 95
+    _run(dbg.McpHttpLogMiddleware(_json_error_app(400, MISSING_SESSION)), _scope(method="GET", sid=None), b"")
+    [line] = [r for r in debug_caplog.records if r.getMessage().startswith("mcp_http GET")]
+    text = line.getMessage()
+    assert "status=400" in text and "type=json" in text and "bytes=95" in text
+    assert "unmatched_error=-32600" in text
+    assert "foreign" not in text and "problem=" not in text
+    assert line.levelno == logging.INFO
+
+
+def test_id_null_error_on_a_request_is_unmatched_not_foreign(debug_caplog):
+    # e.g. a tools/call on an expired session: the server answers before it reads the request id
+    expired = b'{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Not Found: Invalid or expired session ID"}}'
+    _run(dbg.McpHttpLogMiddleware(_json_error_app(404, expired)), _scope(), _call(rid=3))
+    text = _summaries(debug_caplog)[0].getMessage()
+    assert "status=404" in text and "rpc=none" in text and "unmatched_error=-32600" in text
+    assert "foreign" not in text
+
+
+def test_id_null_error_is_not_taken_for_a_request_whose_id_is_the_string_none(debug_caplog):
+    body = json.dumps({"jsonrpc": "2.0", "id": "None", "method": "tools/list"}).encode()
+    _run(dbg.McpHttpLogMiddleware(_json_error_app(400, MISSING_SESSION)), _scope(), body)
+    text = _summaries(debug_caplog)[0].getMessage()
+    assert "rpc=none" in text and "unmatched_error=-32600" in text and "rpc_error_code" not in text
+
+
+def test_a_real_id_on_a_standalone_get_stream_is_still_foreign(debug_caplog):
+    _run(dbg.McpHttpLogMiddleware(_sse_app(_sse(_result(3)))), _scope(method="GET"), b"")
+    [line] = [r for r in debug_caplog.records if r.getMessage().startswith("mcp_http GET")]
+    assert "foreign_ids=3" in line.getMessage() and "problem=foreign_rpc_response" in line.getMessage()
+
+
 def test_tool_error_and_rpc_error_are_reported(debug_caplog):
     error = {"jsonrpc": "2.0", "id": 5, "error": {"code": -32800, "message": f"acnt {ACCOUNT_NO}"}}
     middleware = dbg.McpHttpLogMiddleware(_sse_app(_sse(_result(3, is_error=True))))
