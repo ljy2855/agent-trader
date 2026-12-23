@@ -59,9 +59,10 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
-    from src.services.krx_calendar import DAY_CLOSED, krx_day_status
+    from src.services.krx_calendar import DAY_CLOSED, krx_day_status, krx_regular_session_status
 except Exception:  # pragma: no cover - import fallback
     krx_day_status = None  # type: ignore[assignment]
+    krx_regular_session_status = None  # type: ignore[assignment]
     DAY_CLOSED = "closed"
 
 KST = timezone(timedelta(hours=9))
@@ -327,10 +328,6 @@ def _extract_action(text: str | None) -> str:
 
 
 def _post_discord(title: str, description: str, *, color: int) -> None:
-    if not WEBHOOK_URL:
-        _err("DISCORD_WEBHOOK_URL not set — printing payload instead")
-        print(f"[discord {title}]\n{description}")
-        return
     if len(description) > 3900:
         description = description[:3897] + "..."
     payload = {
@@ -343,6 +340,25 @@ def _post_discord(title: str, description: str, *, color: int) -> None:
             }
         ],
     }
+    _send_payload(payload, label=title)
+
+
+def _post_plain(content: str, *, username: str, dry_run: bool) -> None:
+    """Post ``content`` as a plain message (no embed), as the ops check did by hand."""
+
+    payload = {"username": username, "content": content}
+    if dry_run:
+        print(f"[dry-run] discord payload ({len(content)} chars), not sent:")
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    _send_payload(payload, label=username)
+
+
+def _send_payload(payload: dict, *, label: str) -> None:
+    if not WEBHOOK_URL:
+        _err("DISCORD_WEBHOOK_URL not set — printing payload instead")
+        print(f"[discord {label}]\n{json.dumps(payload, ensure_ascii=False)}")
+        return
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         WEBHOOK_URL,
@@ -481,6 +497,142 @@ def _close_resolved_issues() -> int:
     return closed
 
 
+# --- tagged-comment forwarding (the post-close ops check) --------------------
+# The check agent leaves two comments on its issue: the Discord summary, which
+# ends with the ACTION tag, and a record for the operator's notes. Picking "the
+# assignee's latest comment" would forward whichever came last, so this path
+# forwards the comment that carries the tag. It also waits for the issue to
+# appear (on a late-closing special session the check fires at 17:40, after
+# this job starts) and, when nothing tagged arrives by the deadline, says so
+# from outside the agent runtime — the only alarm that does not depend on the
+# daemon the check watches.
+
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+DISCORD_CONTENT_LIMIT = 2000
+
+
+def _tag_re(tag: str) -> re.Pattern[str]:
+    return re.compile(r"<!--\s*ACTION:\s*" + re.escape(tag) + r"\s*-->", re.IGNORECASE)
+
+
+def _comments(issue_id: str) -> list[dict] | None:
+    rc, out, err = _run(["issue", "comment", "list", issue_id, "--output", "json"])
+    if rc != 0:
+        _err(f"issue comment list {issue_id} failed: {err.strip()}")
+        return None
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    items = data if isinstance(data, list) else (data or {}).get("comments", [])
+    return [c for c in items if isinstance(c, dict)]
+
+
+def tagged_comment(comments: list[dict], tag: str) -> str | None:
+    """The newest comment body that carries ``<!-- ACTION: tag -->``."""
+
+    pattern = _tag_re(tag)
+    hits = [c for c in comments if pattern.search(str(c.get("content") or c.get("body") or ""))]
+    if not hits:
+        return None
+    hits.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+    return str(hits[0].get("content") or hits[0].get("body"))
+
+
+def plain_content(body: str, *, limit: int, issue_ref: str) -> str:
+    """Discord content: HTML comments removed, cut at a line boundary to ``limit``."""
+
+    text = HTML_COMMENT_RE.sub("", body)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) <= limit:
+        return text
+    note = f"\n…(잘림 — 전문은 이슈 {issue_ref})"
+    room = max(limit - len(note), 0)
+    cut = text[:room]
+    if "\n" in cut:
+        cut = cut[: cut.rindex("\n")]
+    return (cut.rstrip() + note)[:limit]
+
+
+def _session_deadline(day_close: datetime | None, minutes: int) -> datetime:
+    close = day_close or datetime.now(KST).replace(hour=15, minute=30, second=0, microsecond=0)
+    return close + timedelta(minutes=minutes)
+
+
+def _today_close() -> datetime | None:
+    if krx_regular_session_status is None:
+        return None
+    now = datetime.now(KST)
+    status = krx_regular_session_status(now.replace(hour=12, minute=0, second=0, microsecond=0))
+    if status.closes_at is None:
+        return None
+    return datetime.combine(now.date(), status.closes_at, KST)
+
+
+def _find_today_issue(args: argparse.Namespace) -> tuple[str | None, str]:
+    issue_id = _autopilot_today_issue_id(args.autopilot) if args.autopilot else None
+    if issue_id is None:
+        issues = _list_today_issues(args.title_prefix)
+        if issues:
+            issue_id = issues[0].get("id")
+    if issue_id is None:
+        return None, "?"
+    meta = _fetch_issue_meta(issue_id) or {}
+    return issue_id, str(meta.get("identifier") or meta.get("title") or issue_id)
+
+
+def _latest_run_status(issue_id: str) -> str | None:
+    rc, out, _e = _run(["issue", "runs", issue_id, "--output", "json"])
+    if rc != 0:
+        return None
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    runs = data if isinstance(data, list) else (data or {}).get("runs", [])
+    runs = [r for r in runs if isinstance(r, dict)]
+    if not runs:
+        return None
+    runs.sort(key=lambda r: r.get("created_at") or r.get("started_at") or "", reverse=True)
+    return str(runs[0].get("status") or "")
+
+
+def forward_tagged(args: argparse.Namespace) -> int:
+    """Wait for today's tagged comment and forward it, or report it missing."""
+
+    deadline = _session_deadline(_today_close(), args.deadline_after_close_minutes)
+    username = args.username or f"Kiwoom Brief {DAILY_LABEL}".strip()
+    issue_id, ref = None, "?"
+    while True:
+        if issue_id is None:
+            issue_id, ref = _find_today_issue(args)
+            if issue_id and args.backfill_project:
+                meta = _fetch_issue_meta(issue_id) or {}
+                if not (meta.get("project_id") or meta.get("projectId")):
+                    _backfill_project(issue_id, args.backfill_project)
+        if issue_id:
+            body = tagged_comment(_comments(issue_id) or [], args.pick_tag)
+            if body is not None:
+                _post_plain(plain_content(body, limit=args.max_chars, issue_ref=ref),
+                            username=username, dry_run=args.dry_run)
+                return 0
+        if datetime.now(KST) >= deadline:
+            break
+        time.sleep(args.poll_seconds)
+
+    if issue_id is None:
+        why = "오늘 점검 이슈가 없습니다(발화 게이트 실패 또는 Multica 오류)"
+    else:
+        status = _latest_run_status(issue_id)
+        why = (f"이슈 {ref}에 `{args.pick_tag}` 요약 댓글이 없습니다"
+               + (f" (마지막 run: {status})" if status else " (run 없음 — daemon·codex 확인)"))
+    title = args.discord_title or "점검"
+    message = (f"⚠️ **{_today_kst()} {title} 미완료** — {deadline:%H:%M}까지 결과가 오지 않았습니다.\n"
+               f"{why}.\n점검 agent·daemon 상태를 확인하세요.")
+    _post_plain(message[: args.max_chars], username=username, dry_run=args.dry_run)
+    return 0
+
+
 def _finish(args: argparse.Namespace, code: int = 0) -> int:
     """Run the optional end-of-day cleanup, then return ``code``.
 
@@ -532,7 +684,26 @@ def main() -> int:
             "for the post-market run so the issue inbox stays clean."
         ),
     )
+    parser.add_argument(
+        "--pick-tag",
+        help=(
+            "Forward the newest comment carrying <!-- ACTION: TAG --> as plain "
+            "content (HTML comments removed), waiting for it until the deadline; "
+            "post a 'missing' notice if it never comes. Used by the post-close check."
+        ),
+    )
+    parser.add_argument("--username", help="Discord username for --pick-tag messages")
+    parser.add_argument("--max-chars", type=int, default=DISCORD_CONTENT_LIMIT,
+                        help="content limit for --pick-tag messages (Discord: 2000)")
+    parser.add_argument("--deadline-after-close-minutes", type=int, default=115,
+                        help="--pick-tag: give up this long after today's close (15:30 + 115 = 17:25)")
+    parser.add_argument("--backfill-project",
+                        help="--pick-tag: bind a project-less issue to this project")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="--pick-tag: print the Discord payload instead of sending it")
     args = parser.parse_args()
+    if args.max_chars > DISCORD_CONTENT_LIMIT:
+        parser.error(f"--max-chars may not exceed {DISCORD_CONTENT_LIMIT}")
 
     closure = _krx_closure_today()
     if closure:
@@ -540,6 +711,9 @@ def main() -> int:
         # issue's squad leader, which is a PM run spent on a closed market.
         print(f"[forward_autopilot_brief] {_today_kst()} KRX 휴장({closure}) — 전달·정리 생략")
         return 0
+
+    if args.pick_tag:
+        return forward_tagged(args)
 
     issue_id: str | None = None
     issue_title: str = "?"

@@ -191,3 +191,114 @@ def test_only_an_unassigned_dated_title_is_the_days_container():
     assert not fab._is_daily_container({**DAILY_1105, "assignee_type": "squad", "assignee_id": "squad-pm"})
     assert not fab._is_daily_container(OPS_ALERT)
     assert not fab._is_daily_container({**DAILY_1105, "title": "2026-11-05 장중 실거래 메모"})
+
+
+# --- tagged-comment forwarding (--pick-tag, the post-close check) -----------
+
+CHECK_ARGS = [
+    "forward_autopilot_brief",
+    "--autopilot=autopilot-check",
+    "--title-prefix=[장후 점검]",
+    "--required-action=CHECK_DONE",
+    "--discord-title=장후 점검",
+    "--pick-tag=CHECK_DONE",
+    "--username=kiwoom 운영 점검",
+    "--poll-seconds=0",
+]
+SUMMARY = "**kiwoom 장후 점검 2026-12-22** — 🟢 정상\n**운영** 390/390분\n<!-- ACTION: CHECK_DONE -->"
+RECORD = "<!-- RECORD: 2026-12-22 -->\n### history\n- 12/22 …"
+
+
+def _check_cli(monkeypatch, *, comments, issue="issue-1", runs=(), project=None):
+    calls = []
+
+    def run(args):
+        calls.append(args)
+        if args[:2] == ["autopilot", "runs"]:
+            rows = [{"triggered_at": "2026-12-22T07:30:05Z", "issue_id": issue}] if issue else []
+            return 0, json.dumps({"runs": rows}), ""
+        if args[:2] == ["issue", "list"]:
+            return 0, json.dumps({"issues": []}), ""
+        if args[:2] == ["issue", "get"]:
+            return 0, json.dumps({"id": issue, "identifier": "OPS-7", "project_id": project}), ""
+        if args[:3] == ["issue", "comment", "list"]:
+            return 0, json.dumps(comments, ensure_ascii=False), ""
+        if args[:2] == ["issue", "runs"]:
+            return 0, json.dumps({"runs": list(runs)}), ""
+        if args[:2] == ["issue", "update"]:
+            return 0, "{}", ""
+        raise AssertionError(args)
+
+    monkeypatch.setattr(fab, "_run", run)
+    posts = []
+    monkeypatch.setattr(fab, "_send_payload", lambda payload, label: posts.append(payload))
+    return calls, posts
+
+
+def test_tagged_summary_is_forwarded_as_plain_content_without_the_record(monkeypatch):
+    _pin(monkeypatch, 2026, 12, 22, 16, 50)
+    calls, posts = _check_cli(monkeypatch, comments=[
+        {"content": SUMMARY, "created_at": "2026-12-22T07:45:00Z"},
+        {"content": RECORD, "created_at": "2026-12-22T07:46:00Z"},
+    ])
+    monkeypatch.setattr(sys, "argv", [*CHECK_ARGS, "--backfill-project=ops"])
+
+    assert fab.main() == 0
+    assert posts == [{"username": "kiwoom 운영 점검",
+                      "content": "**kiwoom 장후 점검 2026-12-22** — 🟢 정상\n**운영** 390/390분"}]
+    assert ["issue", "update", "issue-1", "--project", "ops", "--output", "json"] in calls
+
+
+def test_dry_run_prints_and_sends_nothing(monkeypatch, capsys):
+    _pin(monkeypatch, 2026, 12, 22, 16, 50)
+    _calls, posts = _check_cli(monkeypatch, comments=[{"content": SUMMARY}])
+    monkeypatch.setattr(sys, "argv", [*CHECK_ARGS, "--dry-run"])
+
+    assert fab.main() == 0
+    assert posts == []
+    assert "not sent" in capsys.readouterr().out
+
+
+def test_missing_summary_after_the_deadline_is_reported(monkeypatch):
+    # 17:30 on a regular day is past 15:30 + 115 minutes: no more waiting.
+    _pin(monkeypatch, 2026, 12, 22, 17, 30)
+    _calls, posts = _check_cli(monkeypatch, comments=[{"content": RECORD}],
+                               runs=[{"status": "failed", "created_at": "2026-12-22T07:30:06Z"}])
+    monkeypatch.setattr(sys, "argv", CHECK_ARGS)
+
+    assert fab.main() == 0
+    assert len(posts) == 1
+    text = posts[0]["content"]
+    assert "장후 점검 미완료" in text and "17:25" in text and "OPS-7" in text and "failed" in text
+
+
+def test_no_issue_at_all_is_reported_as_a_gate_failure(monkeypatch):
+    _pin(monkeypatch, 2026, 12, 22, 17, 30)
+    _calls, posts = _check_cli(monkeypatch, comments=[], issue=None)
+    monkeypatch.setattr(sys, "argv", CHECK_ARGS)
+
+    assert fab.main() == 0
+    assert "이슈가 없습니다" in posts[0]["content"]
+
+
+def test_late_special_session_moves_the_deadline(monkeypatch):
+    # CSAT day: close 16:30, so the deadline is 18:25 and 17:30 still waits.
+    _pin(monkeypatch, 2026, 11, 19, 17, 30)
+    assert fab._session_deadline(fab._today_close(), 115).strftime("%H:%M") == "18:25"
+    _pin(monkeypatch, 2026, 12, 22, 17, 30)
+    assert fab._session_deadline(fab._today_close(), 115).strftime("%H:%M") == "17:25"
+
+
+def test_long_summary_is_cut_at_a_line_under_the_limit():
+    body = "\n".join(f"줄 {i} " + "가" * 40 for i in range(80)) + "\n<!-- ACTION: CHECK_DONE -->"
+    text = fab.plain_content(body, limit=2000, issue_ref="OPS-7")
+    assert len(text) <= 2000
+    assert text.endswith("(잘림 — 전문은 이슈 OPS-7)")
+    assert "<!--" not in text
+
+
+def test_max_chars_above_the_discord_limit_is_refused(monkeypatch):
+    monkeypatch.setattr(sys, "argv", [*CHECK_ARGS, "--max-chars=2500"])
+    import pytest
+    with pytest.raises(SystemExit):
+        fab.main()

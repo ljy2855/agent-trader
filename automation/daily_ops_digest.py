@@ -26,7 +26,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, time as dtime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 
 # Running `python automation/daily_ops_digest.py` puts automation/ on
 # sys.path[0], not the repo root, so the src package isn't importable
@@ -247,6 +247,68 @@ def _today_issues() -> list[dict]:
         if cdate == today:
             out_issues.append(it)
     return out_issues
+
+
+# The post-close ops check (16:30, a Multica agent) runs after this digest, so
+# the digest checks the previous trading day's check instead: its issue in the
+# ops-check project must carry the CHECK_DONE summary. A miss here is the
+# second alarm after the forwarder's own "점검 미완료" — the one that still
+# fires when the forwarder itself did not run. Off unless OPS_CHECK_PROJECT is
+# set (it is set when the check leaves its side-by-side run).
+OPS_CHECK_PROJECT = os.environ.get("OPS_CHECK_PROJECT", "")
+CHECK_TITLE_PREFIX = "[장후 점검]"
+CHECK_DONE_RE = re.compile(r"<!--\s*ACTION:\s*CHECK_DONE\s*-->", re.IGNORECASE)
+
+
+def previous_trading_day(day: date, is_trading=None) -> date | None:
+    is_trading = is_trading or is_krx_trading_day
+    if is_trading is None:
+        return None
+    for back in range(1, 15):
+        candidate = day - timedelta(days=back)
+        if is_trading(candidate):
+            return candidate
+    return None
+
+
+def missed_post_close_check(today: date, *, project: str | None = None, run=None,
+                            is_trading=None) -> str | None:
+    """A warning when the previous trading day has no completed post-close check."""
+
+    project = OPS_CHECK_PROJECT if project is None else project
+    run = run or _run
+    if not project:
+        return None
+    day = previous_trading_day(today, is_trading)
+    if day is None:
+        return None
+    rc, out, _e = run([
+        "issue", "list", "--project", project, "--limit", "50",
+        "--sort", "created_at", "--direction", "desc", "--output", "json",
+    ])
+    if rc != 0:
+        return f"장후 점검 기록 조회 실패 ({day}) — Multica 확인"
+    try:
+        issues = json.loads(out).get("issues", [])
+    except (json.JSONDecodeError, AttributeError):
+        return f"장후 점검 기록 조회 실패 ({day}) — Multica 확인"
+    mine = [it for it in issues if str(it.get("title") or "").startswith(f"{CHECK_TITLE_PREFIX} {day.isoformat()}")]
+    if not mine:
+        return f"{day} 장후 점검 이슈 없음 — 16:30 발화·점검 agent 확인"
+    for it in mine:
+        rc, out, _e = run(["issue", "comment", "list", it["id"], "--output", "json"])
+        if rc != 0:
+            continue
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            continue
+        comments = data if isinstance(data, list) else data.get("comments", [])
+        if any(CHECK_DONE_RE.search(str(c.get("content") or c.get("body") or "")) for c in comments
+               if isinstance(c, dict)):
+            return None
+    key = mine[0].get("identifier") or mine[0].get("id")
+    return f"{day} 장후 점검 CHECK_DONE 미확인 ({key})"
 
 
 def _issue_actions(issue_id: str) -> list[str]:
@@ -558,6 +620,10 @@ def main() -> int:
         warns.append("pre-open BRIEF_DONE 미확인")
     if issues and not wrap_done:
         warns.append("wrap WRAP_DONE 미확인")
+    if trading_today:
+        missed = missed_post_close_check(now_kst.date())
+        if missed:
+            warns.append(missed)
 
     # --- compose ---
     if alerts:
