@@ -14,7 +14,9 @@ It only reads. It calls ``kubectl get``, ``kubectl get --raw`` (watcher
 ``/state`` and ``/ledger``, MCP ``/api/dashboard``, and, only when the current
 log file does not reach back to the start of the day, the kubelet's rotated
 container log files through ``nodes/proxy``) and ``kubectl logs``, and,
-when ``--agent-host`` is given, runs a fixed read-only probe over ssh. It never
+when ``--agent-host`` is given, runs a fixed read-only probe over ssh (or
+directly, with ``--agent-host local``, when the check itself runs on the agent
+host). It never
 places, cancels or changes orders, workloads, config or secrets, and it never
 sends anything anywhere: the operator writes the message and sends it.
 
@@ -839,12 +841,27 @@ print(json.dumps(out, ensure_ascii=False))
 '''
 
 
-def check_agent_host(report: Report, host: str, project: str) -> None:
+LOCAL_AGENT_HOST = "local"
+
+
+def agent_host_command(host: str, day: date, project: str) -> list[str]:
+    """The argv that runs AGENT_HOST_PROBE (fed on stdin) on the agent host.
+
+    ``local`` means this script already runs on the agent host (the post-close
+    check agent itself), so the same probe runs here without ssh.
+    """
+
+    if host == LOCAL_AGENT_HOST:
+        return [sys.executable, "-", day.isoformat(), project]
     # ssh joins its arguments into one remote command line, so quote them;
     # an empty project would otherwise vanish instead of arriving as "".
-    remote = " ".join(["python3", "-", shlex.quote(report.day.isoformat()), shlex.quote(project)])
+    remote = " ".join(["python3", "-", shlex.quote(day.isoformat()), shlex.quote(project)])
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote]
+
+
+def check_agent_host(report: Report, host: str, project: str) -> None:
     done = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote],
+        agent_host_command(host, report.day, project),
         input=AGENT_HOST_PROBE, capture_output=True, text=True, timeout=180,
     )
     if done.returncode != 0:
@@ -891,6 +908,32 @@ def grade_agent_host(report: Report, probe: dict[str, Any]) -> None:
             f"{label}: runs {[r.get('status') for r in runs]}"
             + (f" errors {[r.get('error') for r in failed]}" if failed else "")
         ))
+
+
+def check_rollout_audit(report: Report, patterns: list[str]) -> None:
+    """Grade the check agent's own commands (see automation/rollout_audit.py).
+
+    The agent host does not stop the check agent from writing, so a forbidden
+    command is reported here after the fact: one alert per finding, never a
+    pass when no rollout was found.
+    """
+
+    from automation import rollout_audit
+
+    files, commands, findings = rollout_audit.audit_globs(patterns)
+    report.data["self_audit"] = {
+        "files": files, "commands": commands,
+        "findings": [f.__dict__ for f in findings],
+    }
+    if not files:
+        report.add(WARN, "self-audit", f"no rollout matched {patterns}: the check agent's commands were not audited")
+        return
+    for finding in findings[:10]:
+        report.add(ALERT, "self-audit", f"{finding.rule}: {finding.command} ({os.path.basename(finding.file)})")
+    if len(findings) > 10:
+        report.add(ALERT, "self-audit", f"… {len(findings) - 10} more forbidden commands")
+    if not findings:
+        report.add(OK, "self-audit", f"{commands} commands in {len(files)} rollout file(s), none forbidden")
 
 
 # --------------------------------------------------------------------------
@@ -942,6 +985,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-session-reads", action="store_true",
                         help="fetch the dashboard even while the session is open")
     parser.add_argument("--json", help="also write the collected data and findings here")
+    parser.add_argument("--audit-rollouts", action="append", default=[], metavar="GLOB",
+                        help="codex rollout files of the post-close check agent to audit for forbidden "
+                             "commands (repeatable; see automation/rollout_audit.py)")
     parser.add_argument("--etf-shadow-state", default="",
                         help="off by default: also print the paper ETF book's report from this state file "
                              "(read only, see automation/etf_shadow_report.py)")
@@ -971,6 +1017,8 @@ def main(argv: list[str] | None = None) -> int:
         steps.append(("mcp", lambda: check_ingress(kube, report, args.ingress_namespace, args.ingress_deployment)))
     if args.agent_host:
         steps.append(("agents", lambda: check_agent_host(report, args.agent_host, args.multica_project)))
+    if args.audit_rollouts:
+        steps.append(("self-audit", lambda: check_rollout_audit(report, args.audit_rollouts)))
     if args.etf_shadow_state:
         steps.append(("etf-shadow", lambda: check_etf_shadow(report, args.etf_shadow_state)))
 
