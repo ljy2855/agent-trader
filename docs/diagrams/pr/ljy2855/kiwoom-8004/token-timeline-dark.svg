@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1280 620" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="token-timeline-dark-title token-timeline-dark-desc" id="token-timeline-dark-root">
+        <title id="token-timeline-dark-title">키움 토큰 — 12/24 장초 8004와 만료 판정</title>
+        <desc id="token-timeline-dark-desc">12/23 20:59 실시간이 발급한 토큰 T4를 REST와 실시간이 같이 썼고, 12/24 09:00:30부터 2분 동안 계좌평가가 8004로 거부된 뒤 재발급 없이 같은 토큰으로 회복했다. 아래는 expires_dt를 KST로 읽으면 만료 5분 전에 재발급하고, UTC와 비교하던 옛 코드는 9시간 늦게 재발급했음을 보인다.</desc>
+  <defs>
+      <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
+      #token-timeline-dark-root { --color-paper: #2d3142; --color-ink: #f5f5f5; --color-muted: #bfc0c0;
+      --font-sans: 'Geist', 'Noto Sans KR', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace; }
+      #token-timeline-dark-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #token-timeline-dark-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#token-timeline-dark-root .diagram-container { overflow-x: visible; }
+}</style>
+  </defs>
+        <rect width="100%" height="100%" fill="#2d3142"/>
+        <text x="120" y="72" fill="#bfc0c0" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="start">실제 경과 — 12/23 20:59 ~ 12/24 15:46 KST (축은 세 구간으로 끊음)</text>
+        <line x1="120" y1="200" x2="360" y2="200" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <line x1="120" y1="194" x2="120" y2="206" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <line x1="360" y1="194" x2="360" y2="206" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <line x1="384" y1="200" x2="936" y2="200" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <line x1="384" y1="194" x2="384" y2="206" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <line x1="936" y1="194" x2="936" y2="206" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <line x1="960" y1="200" x2="1200" y2="200" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <line x1="960" y1="194" x2="960" y2="206" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <line x1="1200" y1="194" x2="1200" y2="206" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="372" y="203" fill="#949eb2" font-size="11" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">≈</text>
+        <text x="948" y="203" fill="#949eb2" font-size="11" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">≈</text>
+        <text x="120" y="222" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="start">12/23 20:30</text>
+        <text x="360" y="222" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end">21:30</text>
+        <line x1="591" y1="200" x2="591" y2="205" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="591" y="222" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">09:01</text>
+        <line x1="729" y1="200" x2="729" y2="205" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="729" y="222" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">09:02</text>
+        <line x1="867" y1="200" x2="867" y2="205" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="867" y="222" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">09:03</text>
+        <text x="384" y="222" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="start">12/24</text>
+        <text x="960" y="222" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="start">12/24 15:30</text>
+        <text x="1200" y="222" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end">16:00</text>
+        <rect x="516" y="188" width="292" height="24" rx="2" fill="#f08a59" stroke="#f08a59" stroke-width="1" fill-opacity="0.10"/>
+        <line x1="236" y1="154" x2="236" y2="196" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <circle cx="236" cy="200" r="4" fill="#f5f5f5"/>
+        <text x="236" y="130" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">실시간 8005 → T4 발급</text>
+        <text x="236" y="146" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">12/23 20:59:09</text>
+        <line x1="453" y1="154" x2="453" y2="196" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <circle cx="453" cy="200" r="4" fill="#f5f5f5"/>
+        <text x="453" y="130" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">정상 · acnt 2회</text>
+        <text x="453" y="146" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">09:00:00</text>
+        <line x1="874" y1="154" x2="874" y2="196" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <circle cx="874" cy="200" r="4" fill="#f5f5f5"/>
+        <text x="874" y="130" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">같은 T4로 회복</text>
+        <text x="874" y="146" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">09:03:03 · acnt 2회</text>
+        <line x1="1084" y1="154" x2="1084" y2="196" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <circle cx="1084" cy="200" r="4" fill="#f5f5f5"/>
+        <text x="1084" y="130" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">Bye → 8005 → T5 발급</text>
+        <text x="1084" y="146" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">15:45:25 – 15:45:56</text>
+        <line x1="662" y1="154" x2="662" y2="186" stroke="#f08a59" stroke-width="1"/>
+        <text x="662" y="130" fill="#f08a59" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">8004 × 5 · 계좌평가 거부</text>
+        <text x="662" y="146" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">09:00:30 – 09:02:32 · HTTP 200 · oauth2/token 0</text>
+        <circle cx="522" cy="200" r="3.5" fill="#f08a59"/>
+        <circle cx="593" cy="200" r="3.5" fill="#f08a59"/>
+        <circle cx="662" cy="200" r="3.5" fill="#f08a59"/>
+        <circle cx="731" cy="200" r="3.5" fill="#f08a59"/>
+        <circle cx="803" cy="200" r="3.5" fill="#f08a59"/>
+        <path d="M 453,208 V 248 H 465" fill="none" stroke="#949eb2" stroke-width="0.8" stroke-dasharray="3,3"/>
+        <text x="469" y="252" fill="#bfc0c0" font-size="13" font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif" text-anchor="start" font-style="italic">12/23 09:00:00 REST 발급 토큰의 24시간째 — 이미 T4로 바뀌어 쓰이지 않음</text>
+        <rect x="236" y="284" width="124" height="24" rx="2" fill="#f5f5f5" stroke="#bfc0c0" stroke-width="1" fill-opacity="0.06"/>
+        <rect x="384" y="284" width="552" height="24" rx="2" fill="#f5f5f5" stroke="#bfc0c0" stroke-width="1" fill-opacity="0.06"/>
+        <rect x="960" y="284" width="124" height="24" rx="2" fill="#f5f5f5" stroke="#bfc0c0" stroke-width="1" fill-opacity="0.06"/>
+        <text x="660" y="301" fill="#f5f5f5" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">T4 — REST와 실시간이 함께 쓰는 캐시 토큰 (get_token_manager)</text>
+        <text x="236" y="326" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="start">발급</text>
+        <text x="1084" y="326" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end">교체</text>
+        <line x1="120" y1="368" x2="1200" y2="368" stroke="#bfc0c0" stroke-width="0.8" stroke-opacity="0.25"/>
+        <text x="120" y="404" fill="#bfc0c0" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="start">선제 갱신 판정 — 토큰 하나 기준 (키움 수명 24시간, expires_dt는 KST 벽시계)</text>
+        <line x1="900" y1="420" x2="900" y2="564" stroke="#949eb2" stroke-width="1" stroke-dasharray="4,3"/>
+        <text x="908" y="428" fill="#bfc0c0" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="start">키움 만료 = 발급 + 24h</text>
+        <text x="120" y="457" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="start">수정 후 · KST로 읽음</text>
+        <rect x="300" y="440" width="598" height="24" rx="2" fill="#f5f5f5" stroke="#bfc0c0" stroke-width="1" fill-opacity="0.06"/>
+        <line x1="898" y1="434" x2="898" y2="470" stroke="#f08a59" stroke-width="2"/>
+        <text x="912" y="457" fill="#f08a59" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="start">만료 5분 전 재발급</text>
+        <text x="120" y="513" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="start">수정 전 · pod UTC와 비교</text>
+        <rect x="300" y="496" width="600" height="24" rx="2" fill="#f5f5f5" stroke="#bfc0c0" stroke-width="1" fill-opacity="0.06"/>
+        <rect x="900" y="496" width="222" height="24" rx="2" fill="#f5f5f5" stroke="#bfc0c0" stroke-width="1" stroke-dasharray="4,3" fill-opacity="0.03"/>
+        <text x="1011" y="513" fill="#bfc0c0" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">만료된 토큰을 보냄</text>
+        <line x1="1122" y1="490" x2="1122" y2="526" stroke="#bfc0c0" stroke-width="2"/>
+        <text x="1130" y="512" fill="#bfc0c0" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="start">+9h</text>
+        <text x="1011" y="544" fill="#bfc0c0" font-size="13" font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif" text-anchor="middle" font-style="italic">키움 거부(8005) 뒤에야 재발급·재시도</text>
+        <line x1="300" y1="572" x2="1200" y2="572" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <line x1="300" y1="572" x2="300" y2="578" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="300" y="592" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="start">발급</text>
+        <line x1="450" y1="572" x2="450" y2="578" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="450" y="592" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">6h</text>
+        <line x1="600" y1="572" x2="600" y2="578" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="600" y="592" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">12h</text>
+        <line x1="750" y1="572" x2="750" y2="578" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="750" y="592" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">18h</text>
+        <line x1="900" y1="572" x2="900" y2="578" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="900" y="592" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">24h</text>
+        <line x1="1050" y1="572" x2="1050" y2="578" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="1050" y="592" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">30h</text>
+        <line x1="1200" y1="572" x2="1200" y2="578" stroke="#bfc0c0" stroke-width="1" stroke-opacity="0.25"/>
+        <text x="1200" y="592" fill="#949eb2" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end">36h</text>
+      </svg>
