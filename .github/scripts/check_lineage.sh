@@ -17,7 +17,8 @@ case "$TARGETS" in
   all) TARGET_LIST=(deployment/kiwoom-mcp deployment/kiwoom-watcher
          cronjob/kiwoom-watcher-health cronjob/kiwoom-pre-open-autopilot
          cronjob/kiwoom-post-market-autopilot cronjob/kiwoom-pre-open-discord
-         cronjob/kiwoom-post-market-discord cronjob/kiwoom-live-journal cronjob/kiwoom-ops-digest) ;;
+         cronjob/kiwoom-post-market-discord cronjob/kiwoom-live-journal cronjob/kiwoom-ops-digest
+         cronjob/kiwoom-post-close-autopilot cronjob/kiwoom-post-close-discord) ;;
   mcp) TARGET_LIST=(deployment/kiwoom-mcp) ;;
   *) echo "::error::unknown TARGETS '$TARGETS'"; exit 2 ;;
 esac
