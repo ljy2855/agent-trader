@@ -97,6 +97,7 @@ from .order_result import (
     OrderApplyResult,
 )
 from .realtime_stream import RealtimeOrderStream
+from .watcher_alerts import ConsecutiveErrorAlerts
 from .strategy import (
     _normalize_holding_rows,
     _safe_budget_amount,
@@ -693,6 +694,9 @@ class IntradayWatcher:
         # above the score gate) — not merely codes that were scanned.
         self._prev_qualified_codes: set[str] = set()
         self._api_failure_count: int = 0
+        # Discord's view of a failing run: cooldown per error text, recovery
+        # notice — see `watcher_alerts`. Memory only, like the cooldowns below.
+        self._error_alerts = ConsecutiveErrorAlerts(self._config.api_failure_threshold)
         self._last_periodic_review_at: datetime | None = None
         self._cooldowns: dict[str, datetime] = {}  # cooldown_key -> expiry
         # Last applied holding ACTION per stock code: (action, profit_rate, at).
@@ -814,11 +818,18 @@ class IntradayWatcher:
                     self._last_error = str(exc)
                     self._status.mark_tick_error(str(exc))
                     log.exception("watcher tick failed: %s", exc)
-                    if self._api_failure_count >= self._config.api_failure_threshold:
-                        await self._notifier.error(
-                            "Watcher 연속 오류",
-                            f"연속 실패 {self._api_failure_count}회: {exc}",
-                        )
+                    alert = self._error_alerts.failed(exc, session.observed_at)
+                    if alert is not None:
+                        await self._safe_notify_error(*alert)
+                else:
+                    # A finished tick with a degraded read leaves the
+                    # counter above zero; only a clean one ends the run.
+                    recovery = self._error_alerts.completed(
+                        clean=self._api_failure_count == 0,
+                        now=session.observed_at,
+                    )
+                    if recovery is not None:
+                        await self._safe_notify_success(*recovery)
                 self._persist_state()
                 await self._sleep_with_stop(self._config.poll_interval_seconds)
         finally:
@@ -2137,6 +2148,16 @@ class IntradayWatcher:
                 f"{event.stock_name or event.target_role} "
                 f"({event.stock_code or '-'}) — {detail}",
             )
+
+    async def _safe_notify_success(self, title: str, description: str) -> None:
+        """`_safe_notify_error`'s twin for the good news."""
+
+        try:
+            await self._notifier.success(title, description)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - notification is best-effort
+            log.warning("discord success notification failed: %s", exc)
 
     async def _safe_notify_error(self, title: str, description: str) -> None:
         """Send a Discord error that can never itself break the caller.
