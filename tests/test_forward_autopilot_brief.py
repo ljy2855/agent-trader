@@ -54,16 +54,36 @@ def test_holiday_run_neither_forwards_nor_cleans_up(monkeypatch):
 
 
 def test_trading_day_still_pages_when_the_brief_is_missing(monkeypatch):
+    # The autopilot is active and has no run today: the gate failed for good.
+    # This message is how anyone hears about it, and the Job fails with it.
     _pin(monkeypatch, 2026, 10, 6, 8, 50)
     looked, posts = [], []
     monkeypatch.setattr(fab, "_autopilot_today_issue_id", lambda ap: looked.append(ap))
     monkeypatch.setattr(fab, "_list_today_issues", lambda prefix: [])
-    monkeypatch.setattr(fab, "_post_discord", lambda title, desc, **k: posts.append(desc))
+    monkeypatch.setattr(fab, "_autopilot_status", lambda ap: "active")
+    monkeypatch.setattr(fab, "_post_discord", lambda title, desc, **k: posts.append((desc, k["color"])))
+    monkeypatch.setattr(sys, "argv", PRE_OPEN_ARGS)
+
+    assert fab.main() == 1
+    assert looked == ["autopilot-1"]
+    assert len(posts) == 1
+    assert "찾지 못했습니다" in posts[0][0] and "발화 게이트 Job이 실패" in posts[0][0]
+    assert posts[0][1] == fab.COLOR_ERROR
+
+
+def test_a_paused_autopilot_is_reported_but_not_failed(monkeypatch):
+    # Pausing is the operator's stop: the gate skipped it on purpose.
+    _pin(monkeypatch, 2026, 10, 6, 8, 50)
+    posts = []
+    monkeypatch.setattr(fab, "_autopilot_today_issue_id", lambda ap: None)
+    monkeypatch.setattr(fab, "_list_today_issues", lambda prefix: [])
+    monkeypatch.setattr(fab, "_autopilot_status", lambda ap: "paused")
+    monkeypatch.setattr(fab, "_post_discord", lambda title, desc, **k: posts.append((desc, k["color"])))
     monkeypatch.setattr(sys, "argv", PRE_OPEN_ARGS)
 
     assert fab.main() == 0
-    assert looked == ["autopilot-1"]
-    assert posts and "찾지 못했습니다" in posts[0]
+    assert len(posts) == 1 and "`paused`" in posts[0][0]
+    assert posts[0][1] == fab.COLOR_WARN
 
 
 # --- end-of-day cleanup (--close-resolved) -----------------------------------
@@ -209,11 +229,13 @@ SUMMARY = "**kiwoom 장후 점검 2026-12-22** — 🟢 정상\n**운영** 390/3
 RECORD = "<!-- RECORD: 2026-12-22 -->\n### history\n- 12/22 …"
 
 
-def _check_cli(monkeypatch, *, comments, issue="issue-1", runs=(), project=None):
+def _check_cli(monkeypatch, *, comments, issue="issue-1", runs=(), project=None, status="active"):
     calls = []
 
     def run(args):
         calls.append(args)
+        if args[:2] == ["autopilot", "get"]:
+            return 0, json.dumps({"autopilot": {"id": args[2], "status": status}}), ""
         if args[:2] == ["autopilot", "runs"]:
             rows = [{"triggered_at": "2026-12-22T07:30:05Z", "issue_id": issue}] if issue else []
             return 0, json.dumps({"runs": rows}), ""
@@ -277,8 +299,9 @@ def test_no_issue_at_all_is_reported_as_a_gate_failure(monkeypatch):
     _calls, posts = _check_cli(monkeypatch, comments=[], issue=None)
     monkeypatch.setattr(sys, "argv", CHECK_ARGS)
 
-    assert fab.main() == 0
-    assert "이슈가 없습니다" in posts[0]["content"]
+    assert fab.main() == 1
+    assert len(posts) == 1
+    assert "이슈도 없습니다" in posts[0]["content"] and "발화 게이트 Job이 실패" in posts[0]["content"]
 
 
 def test_late_special_session_moves_the_deadline(monkeypatch):

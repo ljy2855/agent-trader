@@ -31,6 +31,14 @@ is triggered — a Job retry, a manual re-run or a leftover Multica trigger can
 not produce a second brief. Exits non-zero when a Multica call fails, so the
 Job retries and the failure shows; a missing brief also surfaces in the 16:00
 digest as an unconfirmed BRIEF_DONE / WRAP_DONE.
+
+Who hears about a gate that fails for good: the forwarder that runs after it
+(08:50, 15:55, 16:35). It finds no run today and, with the autopilot active,
+posts that the gate failed and exits non-zero; when Multica itself cannot be
+read it posts that instead. The gate posts nothing itself — it is retried
+(``backoffLimit: 2``), so it would post up to three times and then once more
+from the forwarder about the same fault. Its log line says whether the CLI
+login looks expired, without the CLI's raw error.
 """
 
 from __future__ import annotations
@@ -46,6 +54,7 @@ from datetime import date, datetime, time, timedelta, timezone
 # daily_ops_digest.py so `src.services` is importable.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from multica_auth import looks_like_auth_failure, redact  # noqa: E402
 from src.services.krx_calendar import (  # noqa: E402
     DAY_CLOSED,
     KRX_SPECIAL_SESSIONS,
@@ -88,7 +97,8 @@ def _multica(*args: str) -> object:
         capture_output=True, text=True, check=False, timeout=60,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"multica {' '.join(args[:2])} failed: {proc.stderr.strip()[:300]}")
+        hint = " (Multica 로그인 만료로 보임 — 클러스터 토큰 교체 필요)" if looks_like_auth_failure(proc.stderr) else ""
+        raise RuntimeError(f"multica {' '.join(args[:2])} failed{hint}: {redact(proc.stderr)}")
     return json.loads(proc.stdout) if proc.stdout.strip() else {}
 
 
