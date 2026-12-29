@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>디스코드 전달 Job — Multica 조회 실패를 따로 알린다</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&family=Noto+Sans+KR:wght@400;500;600&family=Noto+Serif+KR:wght@400&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #2d3142;
+      --color-ink:     #f5f5f5;
+      --color-muted:   #bfc0c0;
+      --color-accent:  #f08a59;
+      --font-sans:     'Geist', 'Noto Sans KR', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink);
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1320px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em;
+      text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400;
+      letter-spacing: -0.02em; line-height: 1.15; color: var(--color-ink); margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 1280px; display: block; }
+    @media print { .diagram-container { overflow-x: visible; } svg { min-width: 0; } }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Flowchart · forward_autopilot_brief</p>
+    <h1>디스코드 전달 Job — Multica 조회 실패를 따로 알린다</h1>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1280 624" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="lookup-failure-dark-title lookup-failure-dark-desc">
+        <title id="lookup-failure-dark-title">디스코드 전달 Job — 조회 실패를 따로 알린다</title>
+        <desc id="lookup-failure-dark-desc">brief·wrap·장후 점검 전달 Job은 휴장일이면 Multica를 부르지 않고 끝나고, 조회가 실패하면 로그인 만료 여부를 적은 메시지를 한 번 보내고 실패로 끝나며, 조회가 되면 결과를 전달하거나 오늘 실행이 없을 때 게이트 실패를 알린다.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bfc0c0"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#f08a59"/></marker>
+        </defs>
+        <rect width="100%" height="100%" fill="#2d3142"/>
+        <line x1="300" y1="108" x2="366" y2="108" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="512" y1="108" x2="598" y2="108" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="538" y="86" width="36" height="16" rx="2" fill="#2d3142"/>
+        <text x="556" y="98" fill="#949eb2" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">휴장</text>
+        <line x1="440" y1="152" x2="440" y2="218" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="446" y="178" width="52" height="16" rx="2" fill="#2d3142"/>
+        <text x="472" y="190" fill="#949eb2" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">개장일</text>
+        <line x1="440" y1="280" x2="440" y2="324" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="512" y1="368" x2="598" y2="368" stroke="#f08a59" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <rect x="538" y="346" width="36" height="16" rx="2" fill="#2d3142"/>
+        <text x="556" y="358" fill="#f08a59" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">실패</text>
+        <line x1="440" y1="412" x2="440" y2="454" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="450" y="426" width="36" height="16" rx="2" fill="#2d3142"/>
+        <text x="468" y="438" fill="#949eb2" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">성공</text>
+        <line x1="512" y1="498" x2="598" y2="498" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="538" y="476" width="36" height="16" rx="2" fill="#2d3142"/>
+        <text x="556" y="488" fill="#949eb2" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">있음</text>
+        <line x1="368" y1="498" x2="302" y2="498" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="318" y="476" width="36" height="16" rx="2" fill="#2d3142"/>
+        <text x="336" y="488" fill="#949eb2" font-size="12" font-weight="500" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">없음</text>
+        <rect x="60" y="80" width="240" height="56" rx="6" fill="#2d3142"/>
+        <rect x="60" y="80" width="240" height="56" rx="6" fill="#363b4e" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="68" y="86" width="32" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="84" y="95" fill="rgba(245,245,245,0.9)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">CRON</text>
+        <text x="180" y="110" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">디스코드 전달 Job</text>
+        <text x="180" y="126" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">08:50 · 15:55 · 16:35</text>
+        <polygon points="440,64 512,108 440,152 368,108" fill="#2d3142"/>
+        <polygon points="440,64 512,108 440,152 368,108" fill="#363b4e" stroke="#f5f5f5" stroke-width="1"/>
+        <text x="440" y="112" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">KRX 휴장?</text>
+        <rect x="600" y="80" width="280" height="56" rx="20" fill="#2d3142"/>
+        <rect x="600" y="80" width="280" height="56" rx="20" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.35)" stroke-width="1"/>
+        <rect x="620" y="86" width="28" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="634" y="95" fill="rgba(245,245,245,0.9)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">END</text>
+        <text x="740" y="110" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">아무것도 부르지 않고 종료</text>
+        <text x="740" y="126" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">exit 0</text>
+        <rect x="320" y="220" width="240" height="60" rx="6" fill="#2d3142"/>
+        <rect x="320" y="220" width="240" height="60" rx="6" fill="#363b4e" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="328" y="226" width="32" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="344" y="235" fill="rgba(245,245,245,0.9)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STEP</text>
+        <text x="440" y="252" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">multica 조회</text>
+        <text x="440" y="268" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">autopilot runs → issue list → runs</text>
+        <polygon points="440,324 512,368 440,412 368,368" fill="#2d3142"/>
+        <polygon points="440,324 512,368 440,412 368,368" fill="#363b4e" stroke="#f5f5f5" stroke-width="1"/>
+        <text x="440" y="372" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">조회 결과</text>
+        <rect x="600" y="336" width="340" height="64" rx="6" fill="#2d3142"/>
+        <rect x="600" y="336" width="340" height="64" rx="6" fill="rgba(240,138,89,0.08)" stroke="#f08a59" stroke-width="1.2"/>
+        <rect x="608" y="342" width="28" height="12" rx="2" fill="transparent" stroke="rgba(240,138,89,0.40)" stroke-width="0.8"/>
+        <text x="622" y="351" fill="rgba(240,138,89,0.9)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">NEW</text>
+        <text x="770" y="370" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">Multica 조회 실패 — 한 번 게시</text>
+        <text x="770" y="386" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">로그인 만료면 즉시 · 그 밖은 재시도 뒤 · exit 1</text>
+        <polygon points="440,454 512,498 440,542 368,498" fill="#2d3142"/>
+        <polygon points="440,454 512,498 440,542 368,498" fill="#363b4e" stroke="#f5f5f5" stroke-width="1"/>
+        <text x="440" y="502" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">오늘 run·이슈</text>
+        <rect x="600" y="470" width="280" height="56" rx="20" fill="#2d3142"/>
+        <rect x="600" y="470" width="280" height="56" rx="20" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.35)" stroke-width="1"/>
+        <rect x="620" y="476" width="28" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="634" y="485" fill="rgba(245,245,245,0.9)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">END</text>
+        <text x="740" y="500" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">결과를 디스코드로 전달</text>
+        <text x="740" y="516" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">exit 0</text>
+        <rect x="40" y="470" width="260" height="56" rx="6" fill="#2d3142"/>
+        <rect x="40" y="470" width="260" height="56" rx="6" fill="#363b4e" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="48" y="476" width="28" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="62" y="485" fill="rgba(245,245,245,0.9)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">NEW</text>
+        <text x="170" y="500" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif" text-anchor="middle">autopilot 활성 → 게이트 실패</text>
+        <text x="170" y="516" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">exit 1 · 정지 상태면 경고 · exit 0</text>
+        <text x="968" y="362" fill="#bfc0c0" font-size="14" font-style="italic" font-family="'Instrument Serif', 'Noto Serif KR', serif">전에는 이 갈래가 없어 실패를</text>
+        <text x="968" y="382" fill="#bfc0c0" font-size="14" font-style="italic" font-family="'Instrument Serif', 'Noto Serif KR', serif">"발화하지 않음"으로 읽고 exit 0이었다</text>
+        <line x1="30" y1="572" x2="1250" y2="572" stroke="rgba(245,245,245,0.10)" stroke-width="0.8"/>
+        <text x="30" y="600" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="120" y="590" width="20" height="14" rx="3" fill="rgba(240,138,89,0.08)" stroke="#f08a59" stroke-width="1"/>
+        <text x="148" y="601" fill="#bfc0c0" font-size="12" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif">새 경로 (Job 실패)</text>
+        <rect x="300" y="590" width="20" height="14" rx="3" fill="#363b4e" stroke="#f5f5f5" stroke-width="1"/>
+        <text x="328" y="601" fill="#bfc0c0" font-size="12" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif">단계</text>
+        <rect x="400" y="590" width="20" height="14" rx="7" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.35)" stroke-width="1"/>
+        <text x="428" y="601" fill="#bfc0c0" font-size="12" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif">끝 (exit 0)</text>
+        <polygon points="540,590 550,597 540,604 530,597" fill="#363b4e" stroke="#f5f5f5" stroke-width="1"/>
+        <text x="560" y="601" fill="#bfc0c0" font-size="12" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif">판단</text>
+        <text x="660" y="601" fill="#bfc0c0" font-size="12" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif">exit 1이면 Job이 Failed로 남는다 · 한 실행에 메시지는 한 번</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>
