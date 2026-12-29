@@ -44,3 +44,12 @@ def _fresh_account_query_pacing():
     kiwoom_client._next_send.clear()
     yield
     kiwoom_client._next_send.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_multica_login(monkeypatch):
+    """The digest renews the CLI login's token. Without this a test that
+    reaches it would read the developer's own ``~/.multica/config.json`` and
+    send that token to the real server."""
+
+    monkeypatch.setenv("MULTICA_CONFIG_PATH", "/nonexistent/multica-config.json")
