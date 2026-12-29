@@ -14,7 +14,9 @@ It only reads. It calls ``kubectl get``, ``kubectl get --raw`` (watcher
 ``/state`` and ``/ledger``, MCP ``/api/dashboard``, and, only when the current
 log file does not reach back to the start of the day, the kubelet's rotated
 container log files through ``nodes/proxy``) and ``kubectl logs``, and,
-when ``--agent-host`` is given, runs a fixed read-only probe over ssh. It never
+when ``--agent-host`` is given, runs a fixed read-only probe over ssh (or
+directly, with ``--agent-host local``, when the check itself runs on the agent
+host). It never
 places, cancels or changes orders, workloads, config or secrets, and it never
 sends anything anywhere: the operator writes the message and sends it.
 
@@ -32,6 +34,12 @@ current file and the check says from what time.
 Logs and the watcher's ``/state`` live only as long as the pod. When every
 pod started after the checked session (a deploy, a restart), the check says
 what it could not count (🟡) instead of grading the missing day as a fault.
+
+The API server's TLS certificate is read with a bare TLS handshake to the
+server in the kubeconfig (no credential is sent, no API call is made), so the
+check warns 30 days and alarms 7 days before it expires. When it expired on
+2026-12-27 every CronJob stopped, the in-cluster health check with them, and
+nothing said so; this check runs outside the cluster.
 
 Kubelet log timestamps carry the node's offset; they are converted to KST.
 The watcher's own log text is UTC, ``/state`` and the ledger are KST.
@@ -56,8 +64,11 @@ import json
 import os
 import re
 import shlex
+import socket
+import ssl
 import subprocess
 import sys
+import urllib.parse
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -514,6 +525,97 @@ def ledger_day_intents(ledger: dict[str, Any], day: date) -> list[dict[str, Any]
     return [row for row in ledger.get("recent") or [] if row.get("trading_day") == day.isoformat()]
 
 
+#: Days before the API server certificate expires at which the check warns
+#: and alarms. kubeadm issues the control-plane certificates for one year and
+#: renews them only on a control-plane upgrade or by hand.
+CERT_WARN_DAYS = 30
+CERT_ALERT_DAYS = 7
+
+
+def _der_element(data: bytes, at: int) -> tuple[int, int, int]:
+    """Tag, start and end of the contents of the DER element at ``at``."""
+
+    if at + 2 > len(data):
+        raise ValueError("truncated DER")
+    tag, length = data[at], data[at + 1]
+    at += 2
+    if length & 0x80:
+        count = length & 0x7F
+        if not 1 <= count <= 4 or at + count > len(data):
+            raise ValueError("bad DER length")
+        length = int.from_bytes(data[at:at + count], "big")
+        at += count
+    if at + length > len(data):
+        raise ValueError("truncated DER")
+    return tag, at, at + length
+
+
+def _asn1_time(tag: int, raw: bytes) -> datetime:
+    text = raw.decode("ascii")
+    if tag == 0x17:  # UTCTime YYMMDDHHMMSSZ; RFC 5280: YY >= 50 is 19YY
+        year = int(text[:2])
+        text = f"{year + (1900 if year >= 50 else 2000)}{text[2:]}"
+    elif tag != 0x18:  # GeneralizedTime YYYYMMDDHHMMSSZ
+        raise ValueError(f"not an ASN.1 time (tag {tag:#x})")
+    return datetime.strptime(text, "%Y%m%d%H%M%SZ").replace(tzinfo=timezone.utc)
+
+
+def certificate_not_after(der: bytes) -> datetime:
+    """``notAfter`` of a DER X.509 certificate (RFC 5280 §4.1), in UTC.
+
+    The standard library parses a certificate only once it has been verified
+    against a CA. The expiry has to be readable when verification would fail
+    (the certificate has expired, or the operator's trust store lacks the
+    cluster CA), so the few fields in front of it are walked here.
+    """
+
+    def expect(want: int, got: int, what: str) -> None:
+        if got != want:
+            raise ValueError(f"{what}: tag {got:#x}, expected {want:#x}")
+
+    tag, at, _ = _der_element(der, 0)
+    expect(0x30, tag, "Certificate")
+    tag, at, _ = _der_element(der, at)
+    expect(0x30, tag, "TBSCertificate")
+    tag, start, end = _der_element(der, at)
+    if tag == 0xA0:  # [0] version, absent in v1 certificates
+        at = end
+        tag, start, end = _der_element(der, at)
+    expect(0x02, tag, "serialNumber")
+    at = end
+    for what in ("signature", "issuer"):
+        tag, _, at = _der_element(der, at)
+        expect(0x30, tag, what)
+    tag, start, _ = _der_element(der, at)
+    expect(0x30, tag, "validity")
+    _, _, after_not_before = _der_element(der, start)
+    tag, start, end = _der_element(der, after_not_before)
+    return _asn1_time(tag, der[start:end])
+
+
+def grade_cert_expiry(not_after: datetime, now: datetime) -> tuple[str, str]:
+    left = not_after - now
+    when = f"{not_after.astimezone(KST):%Y-%m-%d %H:%M} KST"
+    days = left.days  # whole days left, floored
+    if left <= timedelta(0):
+        return ALERT, (f"API server certificate expired at {when}: CronJobs and API clients fail "
+                       "until the control-plane certificates are renewed")
+    if left <= timedelta(days=CERT_ALERT_DAYS):
+        return ALERT, f"API server certificate expires {when} ({days} days left): renew the control-plane certificates now"
+    if left <= timedelta(days=CERT_WARN_DAYS):
+        return WARN, f"API server certificate expires {when} ({days} days left): schedule the control-plane renewal"
+    return OK, f"API server certificate valid until {when} ({days} days)"
+
+
+def api_server_endpoint(server: str) -> tuple[str, int]:
+    """Host and port of the kubeconfig's ``https://`` API server URL."""
+
+    parsed = urllib.parse.urlsplit(server.strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("the kubeconfig's cluster server is not an https:// URL")
+    return parsed.hostname, parsed.port or 443
+
+
 # --------------------------------------------------------------------------
 # collection (shells out; not unit-tested)
 # --------------------------------------------------------------------------
@@ -532,6 +634,20 @@ class Kube:
 
     def json(self, *args: str) -> dict[str, Any]:
         return json.loads(self._run([*args, "-o", "json"]))
+
+    def api_server(self) -> tuple[str, str | None]:
+        """The current context's API server URL and its ``tls-server-name``.
+
+        Read from the local kubeconfig; ``config view`` without ``--raw``
+        prints no credential, and nothing is sent to the cluster.
+        """
+
+        out = self._run([
+            "config", "view", "--minify", "-o",
+            "jsonpath={.clusters[0].cluster.server}{'\\n'}{.clusters[0].cluster.tls-server-name}",
+        ], timeout=30)
+        server, _, name = out.partition("\n")
+        return server.strip(), name.strip() or None
 
     def raw(self, service_port: str, path: str) -> dict[str, Any]:
         url = f"/api/v1/namespaces/{self.namespace}/services/{service_port}/proxy{path}"
@@ -605,6 +721,36 @@ def day_log_lines(kube: Kube, report: Report, section: str, pods: list[dict[str,
         for grade, note in notes:
             report.add(grade, section, note)
     return sorted(parse_kubelet_lines(raw, report.day), key=lambda line: line.at)
+
+
+def fetch_server_certificate(host: str, port: int, server_name: str | None = None,
+                             timeout: float = 10.0) -> bytes:
+    """The DER certificate the server presents in a TLS handshake.
+
+    Not verified on purpose: only its expiry is read, and an expired or
+    unknown-CA certificate is exactly what must still be readable. Nothing
+    is sent after the handshake.
+    """
+
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        with context.wrap_socket(sock, server_hostname=server_name or host) as tls:
+            der = tls.getpeercert(binary_form=True)
+    if not der:
+        raise RuntimeError("the API server presented no certificate")
+    return der
+
+
+def check_api_server_cert(kube: Kube, report: Report, now: datetime,
+                          fetch: Callable[..., bytes] = fetch_server_certificate) -> None:
+    server, server_name = kube.api_server()
+    host, port = api_server_endpoint(server)
+    not_after = certificate_not_after(fetch(host, port, server_name))
+    grade, text = grade_cert_expiry(not_after, now)
+    report.add(grade, "control-plane", text)
+    report.data["api_server_cert_not_after"] = not_after.isoformat()
 
 
 def check_cronjobs(kube: Kube, report: Report) -> None:
@@ -839,12 +985,27 @@ print(json.dumps(out, ensure_ascii=False))
 '''
 
 
-def check_agent_host(report: Report, host: str, project: str) -> None:
+LOCAL_AGENT_HOST = "local"
+
+
+def agent_host_command(host: str, day: date, project: str) -> list[str]:
+    """The argv that runs AGENT_HOST_PROBE (fed on stdin) on the agent host.
+
+    ``local`` means this script already runs on the agent host (the post-close
+    check agent itself), so the same probe runs here without ssh.
+    """
+
+    if host == LOCAL_AGENT_HOST:
+        return [sys.executable, "-", day.isoformat(), project]
     # ssh joins its arguments into one remote command line, so quote them;
     # an empty project would otherwise vanish instead of arriving as "".
-    remote = " ".join(["python3", "-", shlex.quote(report.day.isoformat()), shlex.quote(project)])
+    remote = " ".join(["python3", "-", shlex.quote(day.isoformat()), shlex.quote(project)])
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote]
+
+
+def check_agent_host(report: Report, host: str, project: str) -> None:
     done = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote],
+        agent_host_command(host, report.day, project),
         input=AGENT_HOST_PROBE, capture_output=True, text=True, timeout=180,
     )
     if done.returncode != 0:
@@ -891,6 +1052,32 @@ def grade_agent_host(report: Report, probe: dict[str, Any]) -> None:
             f"{label}: runs {[r.get('status') for r in runs]}"
             + (f" errors {[r.get('error') for r in failed]}" if failed else "")
         ))
+
+
+def check_rollout_audit(report: Report, patterns: list[str]) -> None:
+    """Grade the check agent's own commands (see automation/rollout_audit.py).
+
+    The agent host does not stop the check agent from writing, so a forbidden
+    command is reported here after the fact: one alert per finding, never a
+    pass when no rollout was found.
+    """
+
+    from automation import rollout_audit
+
+    files, commands, findings = rollout_audit.audit_globs(patterns)
+    report.data["self_audit"] = {
+        "files": files, "commands": commands,
+        "findings": [f.__dict__ for f in findings],
+    }
+    if not files:
+        report.add(WARN, "self-audit", f"no rollout matched {patterns}: the check agent's commands were not audited")
+        return
+    for finding in findings[:10]:
+        report.add(ALERT, "self-audit", f"{finding.rule}: {finding.command} ({os.path.basename(finding.file)})")
+    if len(findings) > 10:
+        report.add(ALERT, "self-audit", f"… {len(findings) - 10} more forbidden commands")
+    if not findings:
+        report.add(OK, "self-audit", f"{commands} commands in {len(files)} rollout file(s), none forbidden")
 
 
 # --------------------------------------------------------------------------
@@ -942,6 +1129,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-session-reads", action="store_true",
                         help="fetch the dashboard even while the session is open")
     parser.add_argument("--json", help="also write the collected data and findings here")
+    parser.add_argument("--audit-rollouts", action="append", default=[], metavar="GLOB",
+                        help="codex rollout files of the post-close check agent to audit for forbidden "
+                             "commands (repeatable; see automation/rollout_audit.py)")
     parser.add_argument("--etf-shadow-state", default="",
                         help="off by default: also print the paper ETF book's report from this state file "
                              "(read only, see automation/etf_shadow_report.py)")
@@ -957,6 +1147,8 @@ def main(argv: list[str] | None = None) -> int:
     kube = Kube(args.kubectl, args.namespace)
 
     steps: list[tuple[str, Any]] = [
+        # First: when it has expired, every step after it fails for that reason.
+        ("control-plane", lambda: check_api_server_cert(kube, report, now)),
         ("cronjobs", lambda: check_cronjobs(kube, report)),
         ("watcher", lambda: check_watcher(kube, report, opens, closes)),
     ]
@@ -971,6 +1163,8 @@ def main(argv: list[str] | None = None) -> int:
         steps.append(("mcp", lambda: check_ingress(kube, report, args.ingress_namespace, args.ingress_deployment)))
     if args.agent_host:
         steps.append(("agents", lambda: check_agent_host(report, args.agent_host, args.multica_project)))
+    if args.audit_rollouts:
+        steps.append(("self-audit", lambda: check_rollout_audit(report, args.audit_rollouts)))
     if args.etf_shadow_state:
         steps.append(("etf-shadow", lambda: check_etf_shadow(report, args.etf_shadow_state)))
 

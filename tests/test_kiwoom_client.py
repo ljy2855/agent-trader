@@ -100,6 +100,45 @@ def test_client_retries_once_when_kiwoom_reports_invalid_token(monkeypatch) -> N
     assert recorded_tokens == ["Bearer stale-token", "Bearer fresh-token-1"]
 
 
+def test_an_8004_is_one_failed_read_not_a_reissue(monkeypatch) -> None:
+    """2026-12-24 09:00:30-09:02:32 KST: Kiwoom refused five account reads.
+
+    The refused token kept working from 09:03:03 without a reissue, so 8004
+    is not an expiry. The read fails once, as it did, and nobody asks Kiwoom
+    for a token.
+    """
+
+    settings = Settings(_env_file=None)
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers["authorization"])
+        return httpx.Response(
+            200, json={"return_code": 3, "return_msg": "인증에 실패했습니다[8004]"}
+        )
+
+    token_manager = FakeTokenManager()
+    http_client = httpx.AsyncClient(
+        base_url=settings.active_base_url, transport=httpx.MockTransport(handler)
+    )
+    client = KiwoomClient(settings, token_manager=token_manager, http_client=http_client)
+
+    async def run_test() -> dict[str, Any]:
+        response = await client.post(
+            "/api/dostk/acnt", headers={"api-id": "kt00004"}, json={"qry_tp": "0"}
+        )
+        await http_client.aclose()
+        return response.json()
+
+    monkeypatch.setattr(client_module, "_sleep", lambda _s: asyncio.sleep(0))
+    payload = asyncio.run(run_test())
+
+    assert payload["return_msg"] == "인증에 실패했습니다[8004]"
+    assert sent == ["Bearer stale-token"]
+    assert token_manager.invalidate_calls == 0
+    assert token_manager.force_refresh_calls == 0
+
+
 # --- Auth-expiry classification ---------------------------------------------
 #
 # Kiwoom reports the specific code either at the top level or embedded in the
@@ -131,8 +170,9 @@ def test_expired_token_is_detected_by_code(payload):
         {"return_code": 3, "return_msg": "인증에 실패했습니다[8031:모의투자 미신청 계좌입니다]"},
         {"return_code": 0, "return_msg": "정상처리"},
         {"return_code": 2000, "return_msg": "[2000](308003:주문단가를 입력하십시요)"},
+        {"return_code": 3, "return_msg": "인증에 실패했습니다[8004]"},
     ],
-    ids=["bad-credentials", "mode-mismatch", "success", "order-rejection"],
+    ids=["bad-credentials", "mode-mismatch", "success", "order-rejection", "unlisted-8004"],
 )
 def test_non_expiry_failures_do_not_trigger_a_token_retry(payload):
     """Reissuing cannot fix wrong keys or the wrong mode.

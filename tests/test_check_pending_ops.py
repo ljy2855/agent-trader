@@ -141,3 +141,31 @@ def test_cli_failure_is_silent(monkeypatch):
 
     monkeypatch.setattr(hook.subprocess, "run", boom)
     assert hook.collect_pending("multica", "proj") == ([], set())
+
+
+def test_dev_requests_of_the_ops_check_project_are_listed(monkeypatch, capsys):
+    request = {"id": "r1", "identifier": "OPS-9", "title": "[개발 요청] 2026-12-22 로컬 manifest digest 동기화",
+               "status": "todo", "created_at": "2026-12-22T08:00:00Z"}
+    record = {"id": "c1", "identifier": "OPS-8", "title": "[장후 점검] 2026-12-22", "status": "in_review",
+              "created_at": "2026-12-22T07:30:00Z"}
+    fake = _FakeCLI([request, record], by_status={"todo": [request], "in_review": [record]})
+    monkeypatch.setattr(hook.subprocess, "run", fake)
+    monkeypatch.setenv("OPS_CHECK_PROJECT", "ops")
+    monkeypatch.setenv("MULTICA_PROJECT", "trading")
+    monkeypatch.setenv("MULTICA_BIN", "multica")
+
+    assert hook.main() == 0
+    out = capsys.readouterr().out
+    assert "개발 요청 1건" in out and "OPS-9" in out
+    assert "OPS-8" not in out.split("개발 요청 1건")[1].split("처리:")[0]
+
+
+def test_without_the_ops_project_only_the_trading_project_is_asked(monkeypatch):
+    fake = _FakeCLI([])
+    monkeypatch.setattr(hook.subprocess, "run", fake)
+    monkeypatch.delenv("OPS_CHECK_PROJECT", raising=False)
+    monkeypatch.setattr(hook, "_ops_check_project_id", lambda: None)
+    monkeypatch.setenv("MULTICA_PROJECT", "trading")
+    monkeypatch.setenv("MULTICA_BIN", "multica")
+    assert hook.main() == 0
+    assert all("--project" in c and c[c.index("--project") + 1] == "trading" for c in fake.calls)

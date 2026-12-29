@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""SessionStart hook — surface open `[점검 필요]` ops-handoff issues.
+"""SessionStart hook — surface open `[점검 필요]` and `[개발 요청]` handoffs.
+
+`[개발 요청]` issues come from the post-close ops check (a Multica agent) and
+live in its own project (``OPS_CHECK_PROJECT``); they are listed first.
 
 The daily ops digest (cloud CronJob) creates `[점검 필요]` multica issues
 when it detects operational anomalies it cannot fix on its own. This hook
@@ -47,8 +50,8 @@ OPEN_STATUSES = ("todo", "in_progress", "in_review", "blocked")
 TERMINAL_STATUSES = ("done", "cancelled")
 
 
-def _project_id() -> str | None:
-    v = os.environ.get("MULTICA_PROJECT")
+def _env_or_trading_env(name: str) -> str | None:
+    v = os.environ.get(name)
     if v:
         return v
     # Fall back to parsing trading_env.sh next to this script (the hook runs
@@ -56,12 +59,26 @@ def _project_id() -> str | None:
     env = Path(__file__).resolve().parent / "trading_env.sh"
     try:
         for line in env.read_text().splitlines():
-            m = re.match(r"\s*export\s+MULTICA_PROJECT=([^\s#]+)", line)
+            m = re.match(r"\s*export\s+" + re.escape(name) + r"=([^\s#]+)", line)
             if m:
                 return m.group(1).strip().strip('"').strip("'")
     except OSError:
         pass
     return None
+
+
+def _project_id() -> str | None:
+    return _env_or_trading_env("MULTICA_PROJECT")
+
+
+def _ops_check_project_id() -> str | None:
+    """The post-close check's project, where its `[개발 요청]` handoffs live."""
+
+    return _env_or_trading_env("OPS_CHECK_PROJECT")
+
+
+PENDING_PREFIX = "[점검 필요]"
+DEV_REQUEST_PREFIX = "[개발 요청]"
 
 
 def _list_issues(binary: str, pid: str, *extra: str) -> list[dict]:
@@ -78,7 +95,7 @@ def _list_issues(binary: str, pid: str, *extra: str) -> list[dict]:
     return [it for it in items if isinstance(it, dict)]
 
 
-def collect_pending(binary: str, pid: str) -> tuple[list[dict], set[str]]:
+def collect_pending(binary: str, pid: str, prefix: str = PENDING_PREFIX) -> tuple[list[dict], set[str]]:
     """Open `[점검 필요]` issues, plus any status values we don't enumerate.
 
     Runs one query per open status plus a recency-sorted probe, unioned by
@@ -109,19 +126,39 @@ def collect_pending(binary: str, pid: str) -> tuple[list[dict], set[str]]:
 
     pending = [
         it for it in merged.values()
-        if str(it.get("title", "")).startswith("[점검 필요]")
+        if str(it.get("title", "")).startswith(prefix)
         and it.get("status") not in TERMINAL_STATUSES
     ]
     pending.sort(key=lambda it: str(it.get("created_at") or ""))
     return pending, unknown
 
 
+def _print_dev_requests(binary: str) -> None:
+    """Open `[개발 요청]` handoffs from the post-close check (its own project)."""
+
+    pid = _ops_check_project_id()
+    if not pid:
+        return
+    try:
+        reqs, _unknown = collect_pending(binary, pid, DEV_REQUEST_PREFIX)
+    except Exception:
+        return
+    if not reqs:
+        return
+    print(f"🛠️ 장후 점검의 개발 요청 {len(reqs)}건:")
+    for it in reqs[:10]:
+        ref = it.get("identifier") or it.get("id")
+        print(f"  - {it.get('title')} [{it.get('status')}] {ref}")
+    print("처리: 가져가면 `multica issue status <key> in_progress`, 끝나면 `done`")
+
+
 def main() -> int:
+    binary = os.environ.get("MULTICA_BIN") or shutil.which("multica") \
+        or "/opt/homebrew/bin/multica"
+    _print_dev_requests(binary)
     pid = _project_id()
     if not pid:
         return 0
-    binary = os.environ.get("MULTICA_BIN") or shutil.which("multica") \
-        or "/opt/homebrew/bin/multica"
     try:
         pend, unknown = collect_pending(binary, pid)
     except Exception:

@@ -14,6 +14,10 @@ here; api_failure_count (post-retry failures) is the meaningful proxy.
 Data sources (all reachable from a CronJob pod, no RBAC needed):
   * http://kiwoom-watcher:8001/state — live watcher state
   * multica CLI (issue list / runs / comment list) with config secret
+  * Multica ``POST /api/tokens/current/renew`` with the same saved login —
+    extends the token every Multica CronJob runs under once 7 days are left,
+    and reports its expiry (``GET /api/tokens`` when that call fails; see
+    ``multica_token_finding``)
   * Discord webhook (env)
 """
 
@@ -26,12 +30,20 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, time as dtime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 
 # Running `python automation/daily_ops_digest.py` puts automation/ on
 # sys.path[0], not the repo root, so the src package isn't importable
 # without this. (main_watcher.py runs from the root and never hit this.)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from multica_auth import (  # noqa: E402
+    looks_like_auth_failure,
+    redact,
+    renew_token,
+    renewal_finding,
+    token_expiry,
+)
 
 try:
     # Used to gate the "watcher didn't tick today" check so it doesn't
@@ -212,7 +224,28 @@ def _slot_line(data: dict | None) -> str | None:
     return line
 
 
+class IssueListError(RuntimeError):
+    """``multica issue list`` failed, so today's issues are unknown (not none)."""
+
+    def __init__(self, stderr: str):
+        if looks_like_auth_failure(stderr):
+            cause = "Multica 로그인 만료 또는 무효"
+        else:
+            first = next((line for line in str(stderr or "").splitlines() if line.strip()), "")
+            cause = redact(first, limit=160) or "응답 없음"
+        self.cause = cause
+        super().__init__(cause)
+
+
 def _today_issues() -> list[dict]:
+    """Today's project issues; raises ``IssueListError`` when the list cannot be read.
+
+    An empty list means the project has no issue today. A failed read used to
+    return one too, and the digest then judged the brief, wrap and ACTIONs on
+    nothing: with any failure other than an expired login (which the token
+    check reports) it could post 🟢.
+    """
+
     if not PROJECT:
         return []
     # Default sort is "position" (manual kanban order), unrelated to recency,
@@ -222,18 +255,18 @@ def _today_issues() -> list[dict]:
     # 100 position-ordered issues). Sort by created_at desc so "today" is
     # always within the first page. multica 0.9.0 refuses a limit above 100
     # where older CLIs sent it on and got 100 rows back.
-    rc, out, _err_ = _run(
+    rc, out, err = _run(
         [
             "issue", "list", "--project", PROJECT, "--limit", "100",
             "--sort", "created_at", "--direction", "desc", "--output", "json",
         ]
     )
     if rc != 0:
-        return []
+        raise IssueListError(err)
     try:
         items = json.loads(out).get("issues", [])
-    except (json.JSONDecodeError, AttributeError):
-        return []
+    except (json.JSONDecodeError, AttributeError) as exc:
+        raise IssueListError(f"응답 JSON 해석 실패: {type(exc).__name__}") from exc
     today = _today_kst()
     out_issues = []
     for it in items:
@@ -247,6 +280,68 @@ def _today_issues() -> list[dict]:
         if cdate == today:
             out_issues.append(it)
     return out_issues
+
+
+# The post-close ops check (16:30, a Multica agent) runs after this digest, so
+# the digest checks the previous trading day's check instead: its issue in the
+# ops-check project must carry the CHECK_DONE summary. A miss here is the
+# second alarm after the forwarder's own "점검 미완료" — the one that still
+# fires when the forwarder itself did not run. Off unless OPS_CHECK_PROJECT is
+# set (it is set when the check leaves its side-by-side run).
+OPS_CHECK_PROJECT = os.environ.get("OPS_CHECK_PROJECT", "")
+CHECK_TITLE_PREFIX = "[장후 점검]"
+CHECK_DONE_RE = re.compile(r"<!--\s*ACTION:\s*CHECK_DONE\s*-->", re.IGNORECASE)
+
+
+def previous_trading_day(day: date, is_trading=None) -> date | None:
+    is_trading = is_trading or is_krx_trading_day
+    if is_trading is None:
+        return None
+    for back in range(1, 15):
+        candidate = day - timedelta(days=back)
+        if is_trading(candidate):
+            return candidate
+    return None
+
+
+def missed_post_close_check(today: date, *, project: str | None = None, run=None,
+                            is_trading=None) -> str | None:
+    """A warning when the previous trading day has no completed post-close check."""
+
+    project = OPS_CHECK_PROJECT if project is None else project
+    run = run or _run
+    if not project:
+        return None
+    day = previous_trading_day(today, is_trading)
+    if day is None:
+        return None
+    rc, out, _e = run([
+        "issue", "list", "--project", project, "--limit", "50",
+        "--sort", "created_at", "--direction", "desc", "--output", "json",
+    ])
+    if rc != 0:
+        return f"장후 점검 기록 조회 실패 ({day}) — Multica 확인"
+    try:
+        issues = json.loads(out).get("issues", [])
+    except (json.JSONDecodeError, AttributeError):
+        return f"장후 점검 기록 조회 실패 ({day}) — Multica 확인"
+    mine = [it for it in issues if str(it.get("title") or "").startswith(f"{CHECK_TITLE_PREFIX} {day.isoformat()}")]
+    if not mine:
+        return f"{day} 장후 점검 이슈 없음 — 16:30 발화·점검 agent 확인"
+    for it in mine:
+        rc, out, _e = run(["issue", "comment", "list", it["id"], "--output", "json"])
+        if rc != 0:
+            continue
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            continue
+        comments = data if isinstance(data, list) else data.get("comments", [])
+        if any(CHECK_DONE_RE.search(str(c.get("content") or c.get("body") or "")) for c in comments
+               if isinstance(c, dict)):
+            return None
+    key = mine[0].get("identifier") or mine[0].get("id")
+    return f"{day} 장후 점검 CHECK_DONE 미확인 ({key})"
 
 
 def _issue_actions(issue_id: str) -> list[str]:
@@ -432,6 +527,29 @@ def _failure_rate_lines(
     return [(level, line) for _, level, line in graded]
 
 
+def multica_token_finding(
+    now: datetime | None = None, *, renew=renew_token, lookup=token_expiry,
+) -> tuple[str, str] | None:
+    """``(level, line)`` about the CLI login's token, or None while it is fine.
+
+    The brief/wrap gates, the forwarders and this digest all use one saved
+    login, and a CLI login token lasts 90 days. Until 2026-12-29 nothing in
+    the cluster renewed it (only the agent host's daemon renews its own), and
+    that day it ran out and the pre-open brief was lost. So the digest renews
+    it: one ``POST /api/tokens/current/renew`` a day, which the server ignores
+    until 7 days are left and then extends the same token by 90 days. Runs on
+    every digest, holidays included: expiry does not wait for the market.
+
+    ``info`` when the token was extended (one line with the new expiry),
+    ``alert`` when the call failed, None otherwise; see ``renewal_finding``.
+    """
+
+    try:
+        return renewal_finding(renew(), now or datetime.now(KST), lookup=lookup)
+    except Exception as exc:  # the digest must still post
+        return ("alert", f"Multica 토큰 연장 실패 — {type(exc).__name__}")
+
+
 def restart_warning(started_at: str, today: str) -> str | None:
     """A warning when the watcher restarted after today's open.
 
@@ -454,22 +572,33 @@ def restart_warning(started_at: str, today: str) -> str | None:
 def main() -> int:
     today = _today_kst()
     state = _fetch_state()
+    token_finding = multica_token_finding()
 
     # Hard failure: no state at all. Still post so the absence is visible.
     if state is None:
+        description = (
+            f"`{WATCHER_STATE_URL}` 응답 없음. watcher pod 다운 또는 "
+            "status server 장애 가능. 즉시 점검 필요.\n"
+            "`kubectl -n tools get pods -l app=kiwoom-watcher`"
+        )
+        if token_finding:
+            mark = {"alert": "🔴", "warn": "🟡"}.get(token_finding[0], "🔑")
+            description += f"\n\n{mark} {token_finding[1]}"
         _post_discord([{
             "title": f"🔴 {today} Ops Digest — watcher 상태 조회 실패",
-            "description": (
-                f"`{WATCHER_STATE_URL}` 응답 없음. watcher pod 다운 또는 "
-                "status server 장애 가능. 즉시 점검 필요.\n"
-                "`kubectl -n tools get pods -l app=kiwoom-watcher`"
-            ),
+            "description": description,
             "color": COLOR_ERROR,
         }])
         return 0
 
     alerts: list[str] = []  # 🔴
     warns: list[str] = []   # 🟡
+    token_note = None  # an extension is news, not a finding
+    if token_finding:
+        if token_finding[0] == "info":
+            token_note = token_finding[1]
+        else:
+            (alerts if token_finding[0] == "alert" else warns).append(token_finding[1])
 
     # --- watcher health ---
     regime = state.get("regime") or {}
@@ -525,7 +654,12 @@ def main() -> int:
         (alerts if level == "alert" else warns).append(line)
 
     # --- multica issues today ---
-    issues = _today_issues()
+    try:
+        issues = _today_issues()
+    except IssueListError as exc:
+        issues = []
+        _err(f"multica issue list failed: {exc.cause}")
+        alerts.append(f"Multica 이슈 조회 실패 — 브리프·wrap·ACTION 판정 불가: {exc.cause}")
     action_counts: dict[str, int] = {}
     notag_issues: list[str] = []
     failed_issues: dict[str, list[str]] = {}
@@ -558,6 +692,10 @@ def main() -> int:
         warns.append("pre-open BRIEF_DONE 미확인")
     if issues and not wrap_done:
         warns.append("wrap WRAP_DONE 미확인")
+    if trading_today:
+        missed = missed_post_close_check(now_kst.date())
+        if missed:
+            warns.append(missed)
 
     # --- compose ---
     if alerts:
@@ -600,6 +738,8 @@ def main() -> int:
         f"**오늘 ACTION**: {action_line}\n"
         f"**api_failure**: {api_fail}"
     )
+    if token_note:
+        summary += f"\n🔑 {token_note}"
 
     # Opportunity cost, which nothing reported until 2026-09-21. Over
     # 2026-08-03..09-18 the account returned -0.03% against KOSPI's +10.84%

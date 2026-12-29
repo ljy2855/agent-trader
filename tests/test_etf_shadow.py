@@ -532,6 +532,7 @@ def test_post_close_check_prints_the_paper_section_only_when_asked(tmp_path, mon
     prices, state = _init(tmp_path, rows)
     _run(state, prices, _after_close(rows[139][0]))
     capsys.readouterr()
+    monkeypatch.setattr(pc, "check_api_server_cert", lambda kube, report, now: None)
     monkeypatch.setattr(pc, "check_cronjobs", lambda kube, report: None)
     monkeypatch.setattr(pc, "check_watcher", lambda kube, report, opens, closes: None)
     argv = ["--date", rows[139][0], "--skip-dashboard"] + (["--etf-shadow-state", str(state)] if with_state else [])

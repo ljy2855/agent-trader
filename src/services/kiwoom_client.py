@@ -60,6 +60,14 @@ _TOKEN_EXPIRED_CODES = frozenset({8003, 8005, 8006, 8009, 8015, 8016})
 # or the account is in the wrong mode (8030/8031). Reissuing cannot fix
 # either, so a retry just doubles the failed calls -- and on the order path
 # every extra call is another chance to double-submit.
+#
+# Nor 8004, which Kiwoom answered (HTTP 200, `인증에 실패했습니다[8004]`, no
+# reason text) to the first account read of five ticks in a row from 09:00:30
+# KST on 2026-12-24. It is in neither Kiwoom's published code table nor its
+# own client's. The very token it refused worked again at 09:03:03 and all
+# day after, without a reissue, so it is not an expiry: reissuing would have
+# fixed nothing, and a second try 1.2 seconds later would have landed in the
+# same two-minute outage. It stays a single failure of that read.
 
 
 def embedded_return_code(return_msg: Any) -> int | None:
