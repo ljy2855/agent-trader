@@ -35,7 +35,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 # without this. (main_watcher.py runs from the root and never hit this.)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from multica_auth import expiry_finding, token_expiry  # noqa: E402
+from multica_auth import expiry_finding, looks_like_auth_failure, redact, token_expiry  # noqa: E402
 
 try:
     # Used to gate the "watcher didn't tick today" check so it doesn't
@@ -216,7 +216,28 @@ def _slot_line(data: dict | None) -> str | None:
     return line
 
 
+class IssueListError(RuntimeError):
+    """``multica issue list`` failed, so today's issues are unknown (not none)."""
+
+    def __init__(self, stderr: str):
+        if looks_like_auth_failure(stderr):
+            cause = "Multica 로그인 만료 또는 무효"
+        else:
+            first = next((line for line in str(stderr or "").splitlines() if line.strip()), "")
+            cause = redact(first, limit=160) or "응답 없음"
+        self.cause = cause
+        super().__init__(cause)
+
+
 def _today_issues() -> list[dict]:
+    """Today's project issues; raises ``IssueListError`` when the list cannot be read.
+
+    An empty list means the project has no issue today. A failed read used to
+    return one too, and the digest then judged the brief, wrap and ACTIONs on
+    nothing: with any failure other than an expired login (which the token
+    check reports) it could post 🟢.
+    """
+
     if not PROJECT:
         return []
     # Default sort is "position" (manual kanban order), unrelated to recency,
@@ -226,18 +247,18 @@ def _today_issues() -> list[dict]:
     # 100 position-ordered issues). Sort by created_at desc so "today" is
     # always within the first page. multica 0.9.0 refuses a limit above 100
     # where older CLIs sent it on and got 100 rows back.
-    rc, out, _err_ = _run(
+    rc, out, err = _run(
         [
             "issue", "list", "--project", PROJECT, "--limit", "100",
             "--sort", "created_at", "--direction", "desc", "--output", "json",
         ]
     )
     if rc != 0:
-        return []
+        raise IssueListError(err)
     try:
         items = json.loads(out).get("issues", [])
-    except (json.JSONDecodeError, AttributeError):
-        return []
+    except (json.JSONDecodeError, AttributeError) as exc:
+        raise IssueListError(f"응답 JSON 해석 실패: {type(exc).__name__}") from exc
     today = _today_kst()
     out_issues = []
     for it in items:
@@ -616,7 +637,12 @@ def main() -> int:
         (alerts if level == "alert" else warns).append(line)
 
     # --- multica issues today ---
-    issues = _today_issues()
+    try:
+        issues = _today_issues()
+    except IssueListError as exc:
+        issues = []
+        _err(f"multica issue list failed: {exc.cause}")
+        alerts.append(f"Multica 이슈 조회 실패 — 브리프·wrap·ACTION 판정 불가: {exc.cause}")
     action_counts: dict[str, int] = {}
     notag_issues: list[str] = []
     failed_issues: dict[str, list[str]] = {}

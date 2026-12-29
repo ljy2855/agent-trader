@@ -602,3 +602,134 @@ def test_self_audit_without_a_rollout_is_not_a_pass(tmp_path):
     report = pc.Report(date(2026, 12, 21))
     pc.check_rollout_audit(report, [str(tmp_path / "missing-*.jsonl")])
     assert report.verdict == "주의"
+
+
+# --- API server certificate expiry (2026-12-27 control-plane expiry) ---------
+
+
+def _tlv(tag, body):
+    if len(body) < 0x80:
+        return bytes([tag, len(body)]) + body
+    size = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(size)]) + size + body
+
+
+def _der_cert(not_before, not_after, *, version=True, filler=b""):
+    """A certificate's DER up to its validity: enough for ``certificate_not_after``."""
+
+    tbs = b"".join([
+        _tlv(0xA0, _tlv(0x02, b"\x02")) if version else b"",
+        _tlv(0x02, b"\x01\x23"),
+        _tlv(0x30, _tlv(0x06, b"\x2a\x86\x48\xce\x3d\x04\x03\x02")),
+        _tlv(0x30, _tlv(0x31, _tlv(0x30, _tlv(0x06, b"\x55\x04\x03") + _tlv(0x0C, b"test" + filler)))),
+        _tlv(0x30, not_before + not_after),
+    ])
+    return _tlv(0x30, _tlv(0x30, tbs) + _tlv(0x30, b"") + _tlv(0x03, b"\x00"))
+
+
+def test_not_after_reads_utctime_and_generalizedtime():
+    der = _der_cert(_tlv(0x17, b"261228121800Z"), _tlv(0x17, b"271228121800Z"))
+    assert pc.certificate_not_after(der) == datetime(2027, 12, 28, 12, 18, tzinfo=timezone.utc)
+    # Dates from 2050 on are GeneralizedTime; v1 certificates have no version field;
+    # a long issuer pushes the lengths into the long form.
+    der = _der_cert(_tlv(0x17, b"491231000000Z"), _tlv(0x18, b"20510102030405Z"),
+                    version=False, filler=b"x" * 300)
+    assert pc.certificate_not_after(der) == datetime(2051, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    # RFC 5280: a two-digit year from 50 is 19YY.
+    der = _der_cert(_tlv(0x17, b"500101000000Z"), _tlv(0x17, b"991231235959Z"))
+    assert pc.certificate_not_after(der).year == 1999
+
+
+def test_not_after_refuses_what_is_not_a_certificate():
+    with pytest.raises(ValueError):
+        pc.certificate_not_after(b"\x30\x05\x02\x01")
+    with pytest.raises(ValueError):
+        pc.certificate_not_after(_tlv(0x30, _tlv(0x31, b"")))
+
+
+def test_cert_expiry_grades_at_thirty_and_seven_days():
+    now = datetime(2026, 12, 29, 16, 40, tzinfo=KST)
+
+    def grade(**delta):
+        return pc.grade_cert_expiry(now + timedelta(**delta), now)
+
+    assert grade(days=364)[0] == pc.OK
+    assert grade(days=30, minutes=1)[0] == pc.OK
+    assert grade(days=30) == (pc.WARN, "API server certificate expires 2027-01-28 16:40 KST "
+                                        "(30 days left): schedule the control-plane renewal")
+    assert grade(days=7, minutes=1)[0] == pc.WARN
+    assert grade(days=7)[0] == pc.ALERT
+    assert grade(hours=3)[0] == pc.ALERT
+    expired = grade(days=-2)
+    assert expired[0] == pc.ALERT and "expired at 2026-12-27" in expired[1]
+
+
+def test_api_server_endpoint_from_the_kubeconfig_url():
+    assert pc.api_server_endpoint("https://cp.example:6443") == ("cp.example", 6443)
+    assert pc.api_server_endpoint("https://10.0.0.1") == ("10.0.0.1", 443)
+    with pytest.raises(ValueError):
+        pc.api_server_endpoint("http://cp.example:8080")
+
+
+def test_cert_check_needs_only_the_server_url_and_a_handshake():
+    class FakeKube:
+        def api_server(self):
+            return "https://cp.example:6443", "kubernetes"
+
+    seen = []
+
+    def fetch(host, port, server_name):
+        seen.append((host, port, server_name))
+        return _der_cert(_tlv(0x17, b"261228121800Z"), _tlv(0x17, b"270104121800Z"))
+
+    report = pc.Report(date(2026, 12, 29))
+    pc.check_api_server_cert(FakeKube(), report, datetime(2026, 12, 29, 16, 40, tzinfo=KST), fetch=fetch)
+    assert seen == [("cp.example", 6443, "kubernetes")]
+    assert [(f.grade, f.section) for f in report.findings] == [(pc.ALERT, "control-plane")]
+    assert report.verdict == "이상"
+    assert report.data["api_server_cert_not_after"] == "2027-01-04T12:18:00+00:00"
+
+
+def test_certificate_is_read_from_a_real_handshake_even_when_expired(tmp_path):
+    # A local TLS server with an expired self-signed certificate: the check
+    # must read its date, not fail verification.
+    import socket
+    import ssl
+    import threading
+
+    x509 = pytest.importorskip("cryptography.x509")
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, "test")])
+    not_after = datetime(2026, 12, 27, 5, 38, tzinfo=timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(not_after - timedelta(days=365)).not_valid_after(not_after)
+            .sign(key, hashes.SHA256()))
+    (tmp_path / "c.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (tmp_path / "k.pem").write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(tmp_path / "c.pem", tmp_path / "k.pem")
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+
+    def serve():
+        conn, _ = listener.accept()
+        try:
+            with server_ctx.wrap_socket(conn, server_side=True):
+                pass
+        except (ssl.SSLError, OSError):
+            pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        der = pc.fetch_server_certificate("127.0.0.1", port, timeout=5)
+    finally:
+        thread.join(5)
+        listener.close()
+    assert pc.certificate_not_after(der) == not_after
+    assert pc.grade_cert_expiry(not_after, datetime(2026, 12, 28, 9, 0, tzinfo=KST))[0] == pc.ALERT
