@@ -52,6 +52,11 @@ async def tool_names() -> set[str]:
 def main() -> None:
     run(sys.executable, "main_watcher.py", "--help")
     run(sys.executable, "automation/watcher_health_check.py", "--help")
+    # The Multica CronJobs share automation/multica_auth.py; a missing module
+    # would only show at 08:40. The digest has no --help, so import it.
+    run(sys.executable, "automation/forward_autopilot_brief.py", "--help")
+    run(sys.executable, "automation/autopilot_calendar_gate.py", "--help")
+    run(sys.executable, "-c", "import sys; sys.path.insert(0, 'automation'); import daily_ops_digest")
     run(os.environ.get("MULTICA_BIN", "/usr/local/bin/multica"), "--version")
     for module in ("main_http", "main_watcher", "src.dashboard", "src.agent_overview"):
         run(sys.executable, "-c", f"import {module}")

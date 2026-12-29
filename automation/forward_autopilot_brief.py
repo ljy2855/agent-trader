@@ -34,11 +34,23 @@ Environment (set by the K8s CronJob via the kiwoom-watcher-env secret):
 
 Exit codes:
 * 0 — Discord message sent (with the agent output, even if ACTION tag missing)
-* 0 — Discord message sent with a fallback warning when no issue/run found
-* 0 — never raises in normal operation; logs failures to stderr
+* 0 — Discord message sent with a fallback warning when the agent did not
+  answer in time, or the autopilot is paused
+* 1 — Multica could not be read (one "조회 실패" message was posted), or the
+  autopilot has no run today although it is active (the gate failed; one
+  message was posted). The Job shows Failed so the post-close check sees it.
 
-The script is best-effort by design — Discord errors must never page
-oncall by crashing the CronJob.
+A failed ``multica`` call is not an empty result. On 2026-12-29 the CLI login
+had expired: every lookup failed, the forwarder read that as "no issue today",
+posted "the autopilot did not fire" and exited 0. Now the lookups raise
+``MulticaLookupError`` and the run posts one message that says Multica could
+not be read and whether the login looks expired. A sign-in failure is reported
+at once. Any other failure is retried: three tries for the first lookup, and
+until the deadline while waiting for the agent or the post-close summary.
+
+The script posts at most one message per run. The Job must not retry it
+(``backoffLimit: 0``, ``restartPolicy: Never``), or a failed run posts again.
+Discord errors are logged, never raised.
 """
 
 from __future__ import annotations
@@ -53,6 +65,8 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+
+from multica_auth import looks_like_auth_failure, redact
 
 # automation/ lands on sys.path[0], not the repo root — same shim as
 # daily_ops_digest.py so `src.services` is importable.
@@ -125,6 +139,47 @@ def _run(args: list[str]) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
+class MulticaLookupError(RuntimeError):
+    """A ``multica`` read failed, so "nothing found" would be a guess.
+
+    ``auth`` is True when the CLI says the saved login no longer works; that
+    does not fix itself, so it is reported without waiting. ``detail`` is the
+    redacted error for the pod log only — Discord gets a fixed sentence.
+    """
+
+    def __init__(self, what: str, stderr: str = ""):
+        self.what = what
+        self.auth = looks_like_auth_failure(stderr)
+        self.detail = redact(stderr)
+        super().__init__(f"{what} failed: {self.detail}")
+
+
+def _run_json(args: list[str], what: str) -> object:
+    """Run a read, return its parsed JSON, or raise ``MulticaLookupError``."""
+
+    rc, out, err = _run(args)
+    if rc != 0:
+        raise MulticaLookupError(what, err)
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise MulticaLookupError(what, f"unparseable output ({exc.msg})") from exc
+
+
+def _retrying(lookup, *, attempts: int, wait_seconds: int):
+    """Call ``lookup()``; retry a non-sign-in failure up to ``attempts`` times."""
+
+    for attempt in range(1, max(attempts, 1) + 1):
+        try:
+            return lookup()
+        except MulticaLookupError as exc:
+            _err(str(exc))
+            if exc.auth or attempt >= attempts:
+                raise
+            time.sleep(wait_seconds)
+    raise AssertionError("unreachable")
+
+
 def _list_today_issues(title_prefix: str) -> list[dict]:
     """Find issues created today whose title starts with the given prefix.
 
@@ -140,7 +195,7 @@ def _list_today_issues(title_prefix: str) -> list[dict]:
     # nothing. Same defect the digest hit on 2026-07-24 (SWO-614). This call
     # is workspace-wide on purpose (see docstring), so its page is the most
     # crowded of any issue-list site here.
-    rc, out, err = _run(
+    data = _run_json(
         [
             "issue",
             "list",
@@ -152,16 +207,9 @@ def _list_today_issues(title_prefix: str) -> list[dict]:
             "created_at",
             "--direction",
             "desc",
-        ]
+        ],
+        "issue list",
     )
-    if rc != 0:
-        _err(f"issue list failed: {err.strip()}")
-        return []
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError as exc:
-        _err(f"issue list parse failed: {exc}")
-        return []
     items = data if isinstance(data, list) else (data or {}).get("issues", [])
     matched: list[dict] = []
     for issue in items:
@@ -185,21 +233,15 @@ def _autopilot_today_issue_id(autopilot_id: str) -> str | None:
 
     Queries ``multica autopilot runs <id>`` and picks the run whose
     ``triggered_at`` falls on today's KST date. Returns its ``issue_id``
-    or ``None`` if no run fired today yet.
+    or ``None`` if no run fired today yet. Raises ``MulticaLookupError``
+    when the runs cannot be read.
     """
 
     today = _today_kst()
-    rc, out, err = _run(
-        ["autopilot", "runs", autopilot_id, "--output", "json", "--limit", "20"]
+    data = _run_json(
+        ["autopilot", "runs", autopilot_id, "--output", "json", "--limit", "20"],
+        "autopilot runs",
     )
-    if rc != 0:
-        _err(f"autopilot runs {autopilot_id} failed: {err.strip()}")
-        return None
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError as exc:
-        _err(f"autopilot runs parse failed: {exc}")
-        return None
     runs = data if isinstance(data, list) else (data or {}).get("runs", [])
     # Convert UTC triggered_at to KST date and pick today's run (latest).
     candidates: list[tuple[str, dict]] = []
@@ -225,7 +267,7 @@ def _autopilot_today_issue_id(autopilot_id: str) -> str | None:
 def _fetch_issue_meta(issue_id: str) -> dict | None:
     rc, out, err = _run(["issue", "get", issue_id, "--output", "json"])
     if rc != 0:
-        _err(f"issue get {issue_id} failed: {err.strip()}")
+        _err(f"issue get {issue_id} failed: {redact(err)}")
         return None
     try:
         data = json.loads(out)
@@ -246,20 +288,13 @@ def _backfill_project(issue_id: str, project_id: str) -> bool:
 
     rc, _out, err = _run(["issue", "update", issue_id, "--project", project_id, "--output", "json"])
     if rc != 0:
-        _err(f"issue project backfill {issue_id} failed: {err.strip()}")
+        _err(f"issue project backfill {issue_id} failed: {redact(err)}")
         return False
     return True
 
 
 def _latest_completed_run(issue_id: str) -> dict | None:
-    rc, out, err = _run(["issue", "runs", issue_id, "--output", "json"])
-    if rc != 0:
-        _err(f"issue runs {issue_id} failed: {err.strip()}")
-        return None
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
-        return None
+    data = _run_json(["issue", "runs", issue_id, "--output", "json"], "issue runs")
     runs = data if isinstance(data, list) else (data or {}).get("runs", [])
     completed = [r for r in runs if isinstance(r, dict) and r.get("status") == "completed"]
     if not completed:
@@ -281,7 +316,7 @@ def _latest_agent_comment(issue_id: str, *, agent_id: str | None, since: str | N
         ["issue", "comment", "list", issue_id, "--output", "json"]
     )
     if rc != 0:
-        _err(f"issue comment list {issue_id} failed: {err.strip()}")
+        _err(f"issue comment list {issue_id} failed: {redact(err)}")
         return None
     try:
         data = json.loads(out)
@@ -307,11 +342,21 @@ def _latest_agent_comment(issue_id: str, *, agent_id: str | None, since: str | N
 
 
 def _wait_for_run(issue_id: str, *, timeout_seconds: int, poll_seconds: int) -> dict | None:
-    """Poll until a completed run exists or the timeout elapses."""
+    """Poll until a completed run exists or the timeout elapses.
+
+    A failed read is retried like an unfinished run; a sign-in failure, or a
+    failure on the last read, raises ``MulticaLookupError``.
+    """
 
     deadline = time.time() + max(timeout_seconds, 1)
     while time.time() < deadline:
-        run = _latest_completed_run(issue_id)
+        try:
+            run = _latest_completed_run(issue_id)
+        except MulticaLookupError as exc:
+            _err(str(exc))
+            if exc.auth:
+                raise
+            run = None
         if run is not None:
             return run
         time.sleep(poll_seconds)
@@ -445,7 +490,7 @@ def _list_by_status(status: str) -> list[dict] | None:
         ]
     )
     if rc != 0:
-        _err(f"close-resolved list failed ({status}): {err.strip()}")
+        _err(f"close-resolved list failed ({status}): {redact(err)}")
         return None
     try:
         return json.loads(out).get("issues", [])
@@ -491,7 +536,7 @@ def _close_resolved_issues() -> int:
         if crc == 0:
             closed += 1
         else:
-            _err(f"close-resolved status failed {it['id']}: {cerr.strip()}")
+            _err(f"close-resolved status failed {it['id']}: {redact(cerr)}")
     if closed:
         _err(f"close-resolved: moved {closed} issue(s) to done")
     return closed
@@ -515,15 +560,8 @@ def _tag_re(tag: str) -> re.Pattern[str]:
     return re.compile(r"<!--\s*ACTION:\s*" + re.escape(tag) + r"\s*-->", re.IGNORECASE)
 
 
-def _comments(issue_id: str) -> list[dict] | None:
-    rc, out, err = _run(["issue", "comment", "list", issue_id, "--output", "json"])
-    if rc != 0:
-        _err(f"issue comment list {issue_id} failed: {err.strip()}")
-        return None
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
-        return None
+def _comments(issue_id: str) -> list[dict]:
+    data = _run_json(["issue", "comment", "list", issue_id, "--output", "json"], "issue comment list")
     items = data if isinstance(data, list) else (data or {}).get("comments", [])
     return [c for c in items if isinstance(c, dict)]
 
@@ -597,40 +635,104 @@ def _latest_run_status(issue_id: str) -> str | None:
     return str(runs[0].get("status") or "")
 
 
+def _autopilot_status(autopilot_id: str) -> str | None:
+    """The autopilot's status (``active``, ``paused``…); raises when unreadable."""
+
+    data = _run_json(["autopilot", "get", autopilot_id, "--output", "json"], "autopilot get")
+    data = data if isinstance(data, dict) else {}
+    status = (data.get("autopilot") or data).get("status")
+    return str(status) if status else None
+
+
+def _missing_run_notice(args: argparse.Namespace) -> tuple[str, bool]:
+    """Why today has no autopilot run, and whether that is a failure.
+
+    A paused autopilot is the operator's stop: the gate skips it on purpose.
+    An active one with no run means the gate Job failed for good — this
+    message is how anyone hears about that, so the gate itself stays quiet
+    and nothing is said twice.
+    """
+
+    status = _autopilot_status(args.autopilot) if args.autopilot else None
+    if status and status != "active":
+        return f"autopilot이 `{status}` 상태라 오늘은 발화하지 않았습니다(수동 정지).", False
+    return ("오늘 autopilot 실행 기록도 이슈도 없습니다. 발화 게이트 Job이 실패한 것으로 보입니다 — "
+            "Job 상태와 로그를 확인하세요."), True
+
+
+def _report_lookup_failure(args: argparse.Namespace, exc: MulticaLookupError) -> int:
+    """Post the one "Multica could not be read" message and fail the run.
+
+    The text is fixed: neither the CLI's error nor anything else from it goes
+    to Discord, so no credential can ride along.
+    """
+
+    _err(f"giving up: {exc}")
+    cause = (
+        "Multica 로그인이 만료됐거나 폐기된 것으로 보입니다. 클러스터의 Multica 토큰을 새로 넣어야 합니다."
+        if exc.auth
+        else "로그인 오류는 아닙니다. Multica 서버나 네트워크를 확인하세요."
+    )
+    text = (
+        f"🔴 Multica 조회 실패 — 오늘 {args.discord_title} 결과를 확인하지 못했습니다 (`{exc.what}`).\n"
+        f"{cause}\n같은 원인이면 발화 게이트도 실패했고, 이후 Multica를 쓰는 Job도 실패합니다."
+    )
+    if args.pick_tag:
+        username = args.username or f"Kiwoom Brief {DAILY_LABEL}".strip()
+        _post_plain(text[: args.max_chars], username=username, dry_run=args.dry_run)
+    else:
+        _post_discord(_fmt_title(args.discord_emoji, args.discord_title), text, color=COLOR_ERROR)
+    return 1
+
+
 def forward_tagged(args: argparse.Namespace) -> int:
     """Wait for today's tagged comment and forward it, or report it missing."""
 
     deadline = _session_deadline(_today_close(), args.deadline_after_close_minutes)
     username = args.username or f"Kiwoom Brief {DAILY_LABEL}".strip()
     issue_id, ref = None, "?"
+    lookup_error: MulticaLookupError | None = None
     while True:
-        if issue_id is None:
-            issue_id, ref = _find_today_issue(args)
-            if issue_id and args.backfill_project:
-                meta = _fetch_issue_meta(issue_id) or {}
-                if not (meta.get("project_id") or meta.get("projectId")):
-                    _backfill_project(issue_id, args.backfill_project)
-        if issue_id:
-            body = tagged_comment(_comments(issue_id) or [], args.pick_tag)
-            if body is not None:
-                _post_plain(plain_content(body, limit=args.max_chars, issue_ref=ref),
-                            username=username, dry_run=args.dry_run)
-                return 0
+        try:
+            if issue_id is None:
+                issue_id, ref = _find_today_issue(args)
+                if issue_id and args.backfill_project:
+                    meta = _fetch_issue_meta(issue_id) or {}
+                    if not (meta.get("project_id") or meta.get("projectId")):
+                        _backfill_project(issue_id, args.backfill_project)
+            if issue_id:
+                body = tagged_comment(_comments(issue_id), args.pick_tag)
+                if body is not None:
+                    _post_plain(plain_content(body, limit=args.max_chars, issue_ref=ref),
+                                username=username, dry_run=args.dry_run)
+                    return 0
+            lookup_error = None
+        except MulticaLookupError as exc:
+            _err(str(exc))
+            if exc.auth:
+                return _report_lookup_failure(args, exc)
+            lookup_error = exc
         if datetime.now(KST) >= deadline:
             break
         time.sleep(args.poll_seconds)
 
+    if lookup_error is not None:
+        return _report_lookup_failure(args, lookup_error)
+    failed = False
     if issue_id is None:
-        why = "오늘 점검 이슈가 없습니다(발화 게이트 실패 또는 Multica 오류)"
+        try:
+            why, failed = _missing_run_notice(args)
+        except MulticaLookupError as exc:
+            return _report_lookup_failure(args, exc)
     else:
         status = _latest_run_status(issue_id)
         why = (f"이슈 {ref}에 `{args.pick_tag}` 요약 댓글이 없습니다"
-               + (f" (마지막 run: {status})" if status else " (run 없음 — daemon·codex 확인)"))
+               + (f" (마지막 run: {status})" if status else " (run 없음 — daemon·codex 확인)") + ".")
     title = args.discord_title or "점검"
     message = (f"⚠️ **{_today_kst()} {title} 미완료** — {deadline:%H:%M}까지 결과가 오지 않았습니다.\n"
-               f"{why}.\n점검 agent·daemon 상태를 확인하세요.")
+               f"{why}\n점검 agent·daemon 상태를 확인하세요.")
     _post_plain(message[: args.max_chars], username=username, dry_run=args.dry_run)
-    return 0
+    return 1 if failed else 0
 
 
 def _finish(args: argparse.Namespace, code: int = 0) -> int:
@@ -714,12 +816,23 @@ def main() -> int:
 
     if args.pick_tag:
         return forward_tagged(args)
+    try:
+        return forward_latest_run(args)
+    except MulticaLookupError as exc:
+        return _report_lookup_failure(args, exc)
+
+
+def forward_latest_run(args: argparse.Namespace) -> int:
+    """The brief/wrap path: forward the agent's answer on today's autopilot issue."""
 
     issue_id: str | None = None
     issue_title: str = "?"
+    # Read failures are retried a few times here: the agent's run has minutes
+    # to go, a blip should not page. A sign-in failure is reported at once.
+    lookup_retry = {"attempts": 3, "wait_seconds": args.poll_seconds}
 
     if args.autopilot:
-        issue_id = _autopilot_today_issue_id(args.autopilot)
+        issue_id = _retrying(lambda: _autopilot_today_issue_id(args.autopilot), **lookup_retry)
         if issue_id:
             meta = _fetch_issue_meta(issue_id)
             if meta:
@@ -727,17 +840,15 @@ def main() -> int:
 
     if issue_id is None:
         # Fallback: title-prefix search (legacy path)
-        issues = _list_today_issues(args.title_prefix)
+        issues = _retrying(lambda: _list_today_issues(args.title_prefix), **lookup_retry)
         if not issues:
+            why, failed = _missing_run_notice(args)
             _post_discord(
                 _fmt_title(args.discord_emoji, args.discord_title),
-                (
-                    f"⚠️ 오늘 `{args.title_prefix}` 이슈를 찾지 못했습니다. "
-                    f"Multica autopilot이 발화하지 않았거나 PM agent 트리거 실패입니다."
-                ),
-                color=COLOR_ERROR,
+                f"⚠️ 오늘 `{args.title_prefix}` 이슈를 찾지 못했습니다. {why}",
+                color=COLOR_ERROR if failed else COLOR_WARN,
             )
-            return _finish(args)
+            return _finish(args, 1 if failed else 0)
         issue = issues[0]
         issue_id = issue["id"]
         issue_title = issue.get("title") or issue_id

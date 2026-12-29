@@ -14,6 +14,8 @@ here; api_failure_count (post-retry failures) is the meaningful proxy.
 Data sources (all reachable from a CronJob pod, no RBAC needed):
   * http://kiwoom-watcher:8001/state — live watcher state
   * multica CLI (issue list / runs / comment list) with config secret
+  * Multica ``GET /api/tokens`` with the same saved login — the expiry of the
+    token every Multica CronJob runs under (see ``multica_token_finding``)
   * Discord webhook (env)
 """
 
@@ -32,6 +34,8 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 # sys.path[0], not the repo root, so the src package isn't importable
 # without this. (main_watcher.py runs from the root and never hit this.)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from multica_auth import expiry_finding, token_expiry  # noqa: E402
 
 try:
     # Used to gate the "watcher didn't tick today" check so it doesn't
@@ -494,6 +498,24 @@ def _failure_rate_lines(
     return [(level, line) for _, level, line in graded]
 
 
+def multica_token_finding(now: datetime | None = None, *, lookup=token_expiry) -> tuple[str, str] | None:
+    """``(level, line)`` about the CLI login's token, or None while it is fine.
+
+    The brief/wrap gates, the forwarders and this digest all use one saved
+    login, and a CLI login token lasts 90 days. Nothing renews it — only the
+    agent host's daemon renews its own — so on 2026-12-29 it ran out and the
+    pre-open brief was lost. This warns from 14 days left (more urgently from
+    7, as an alert from 3) and alerts once the server refuses the token. It
+    runs on every digest, holidays included: expiry does not wait for the
+    market. It never renews anything.
+    """
+
+    try:
+        return expiry_finding(lookup(), now or datetime.now(KST))
+    except Exception as exc:  # the digest must still post
+        return ("warn", f"Multica 토큰 만료일 확인 실패 — {type(exc).__name__}")
+
+
 def restart_warning(started_at: str, today: str) -> str | None:
     """A warning when the watcher restarted after today's open.
 
@@ -516,22 +538,29 @@ def restart_warning(started_at: str, today: str) -> str | None:
 def main() -> int:
     today = _today_kst()
     state = _fetch_state()
+    token_finding = multica_token_finding()
 
     # Hard failure: no state at all. Still post so the absence is visible.
     if state is None:
+        description = (
+            f"`{WATCHER_STATE_URL}` 응답 없음. watcher pod 다운 또는 "
+            "status server 장애 가능. 즉시 점검 필요.\n"
+            "`kubectl -n tools get pods -l app=kiwoom-watcher`"
+        )
+        if token_finding:
+            mark = "🔴" if token_finding[0] == "alert" else "🟡"
+            description += f"\n\n{mark} {token_finding[1]}"
         _post_discord([{
             "title": f"🔴 {today} Ops Digest — watcher 상태 조회 실패",
-            "description": (
-                f"`{WATCHER_STATE_URL}` 응답 없음. watcher pod 다운 또는 "
-                "status server 장애 가능. 즉시 점검 필요.\n"
-                "`kubectl -n tools get pods -l app=kiwoom-watcher`"
-            ),
+            "description": description,
             "color": COLOR_ERROR,
         }])
         return 0
 
     alerts: list[str] = []  # 🔴
     warns: list[str] = []   # 🟡
+    if token_finding:
+        (alerts if token_finding[0] == "alert" else warns).append(token_finding[1])
 
     # --- watcher health ---
     regime = state.get("regime") or {}
