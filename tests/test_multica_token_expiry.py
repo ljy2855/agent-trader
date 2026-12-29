@@ -204,5 +204,8 @@ def test_a_lookup_that_raises_does_not_stop_the_digest():
     def boom():
         raise RuntimeError("unexpected")
 
-    level, line = digest.multica_token_finding(NOW, lookup=boom)
-    assert level == "warn" and "확인 실패" in line
+    failed = multica_auth.RenewResult("error", detail="URLError")
+    level, line = digest.multica_token_finding(NOW, renew=lambda: failed, lookup=boom)
+    assert level == "alert" and "연장 실패 (URLError)" in line and "확인 실패 — RuntimeError" in line
+    level, line = digest.multica_token_finding(NOW, renew=boom)
+    assert level == "alert" and "연장 실패 — RuntimeError" in line

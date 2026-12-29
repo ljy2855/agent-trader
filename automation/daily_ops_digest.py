@@ -14,8 +14,10 @@ here; api_failure_count (post-retry failures) is the meaningful proxy.
 Data sources (all reachable from a CronJob pod, no RBAC needed):
   * http://kiwoom-watcher:8001/state — live watcher state
   * multica CLI (issue list / runs / comment list) with config secret
-  * Multica ``GET /api/tokens`` with the same saved login — the expiry of the
-    token every Multica CronJob runs under (see ``multica_token_finding``)
+  * Multica ``POST /api/tokens/current/renew`` with the same saved login —
+    extends the token every Multica CronJob runs under once 7 days are left,
+    and reports its expiry (``GET /api/tokens`` when that call fails; see
+    ``multica_token_finding``)
   * Discord webhook (env)
 """
 
@@ -35,7 +37,13 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 # without this. (main_watcher.py runs from the root and never hit this.)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from multica_auth import expiry_finding, looks_like_auth_failure, redact, token_expiry  # noqa: E402
+from multica_auth import (  # noqa: E402
+    looks_like_auth_failure,
+    redact,
+    renew_token,
+    renewal_finding,
+    token_expiry,
+)
 
 try:
     # Used to gate the "watcher didn't tick today" check so it doesn't
@@ -519,22 +527,27 @@ def _failure_rate_lines(
     return [(level, line) for _, level, line in graded]
 
 
-def multica_token_finding(now: datetime | None = None, *, lookup=token_expiry) -> tuple[str, str] | None:
+def multica_token_finding(
+    now: datetime | None = None, *, renew=renew_token, lookup=token_expiry,
+) -> tuple[str, str] | None:
     """``(level, line)`` about the CLI login's token, or None while it is fine.
 
     The brief/wrap gates, the forwarders and this digest all use one saved
-    login, and a CLI login token lasts 90 days. Nothing renews it — only the
-    agent host's daemon renews its own — so on 2026-12-29 it ran out and the
-    pre-open brief was lost. This warns from 14 days left (more urgently from
-    7, as an alert from 3) and alerts once the server refuses the token. It
-    runs on every digest, holidays included: expiry does not wait for the
-    market. It never renews anything.
+    login, and a CLI login token lasts 90 days. Until 2026-12-29 nothing in
+    the cluster renewed it (only the agent host's daemon renews its own), and
+    that day it ran out and the pre-open brief was lost. So the digest renews
+    it: one ``POST /api/tokens/current/renew`` a day, which the server ignores
+    until 7 days are left and then extends the same token by 90 days. Runs on
+    every digest, holidays included: expiry does not wait for the market.
+
+    ``info`` when the token was extended (one line with the new expiry),
+    ``alert`` when the call failed, None otherwise; see ``renewal_finding``.
     """
 
     try:
-        return expiry_finding(lookup(), now or datetime.now(KST))
+        return renewal_finding(renew(), now or datetime.now(KST), lookup=lookup)
     except Exception as exc:  # the digest must still post
-        return ("warn", f"Multica 토큰 만료일 확인 실패 — {type(exc).__name__}")
+        return ("alert", f"Multica 토큰 연장 실패 — {type(exc).__name__}")
 
 
 def restart_warning(started_at: str, today: str) -> str | None:
@@ -569,7 +582,7 @@ def main() -> int:
             "`kubectl -n tools get pods -l app=kiwoom-watcher`"
         )
         if token_finding:
-            mark = "🔴" if token_finding[0] == "alert" else "🟡"
+            mark = {"alert": "🔴", "warn": "🟡"}.get(token_finding[0], "🔑")
             description += f"\n\n{mark} {token_finding[1]}"
         _post_discord([{
             "title": f"🔴 {today} Ops Digest — watcher 상태 조회 실패",
@@ -580,8 +593,12 @@ def main() -> int:
 
     alerts: list[str] = []  # 🔴
     warns: list[str] = []   # 🟡
+    token_note = None  # an extension is news, not a finding
     if token_finding:
-        (alerts if token_finding[0] == "alert" else warns).append(token_finding[1])
+        if token_finding[0] == "info":
+            token_note = token_finding[1]
+        else:
+            (alerts if token_finding[0] == "alert" else warns).append(token_finding[1])
 
     # --- watcher health ---
     regime = state.get("regime") or {}
@@ -721,6 +738,8 @@ def main() -> int:
         f"**오늘 ACTION**: {action_line}\n"
         f"**api_failure**: {api_fail}"
     )
+    if token_note:
+        summary += f"\n🔑 {token_note}"
 
     # Opportunity cost, which nothing reported until 2026-09-21. Over
     # 2026-08-03..09-18 the account returned -0.03% against KOSPI's +10.84%
