@@ -71,8 +71,9 @@ import sys
 import urllib.parse
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any, Callable, Iterable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -224,8 +225,49 @@ def cron_due_on(schedule: str, day: date) -> bool:
     return dom_ok and dow_ok
 
 
-def grade_cronjob(item: dict[str, Any], day: date, jobs: list[dict[str, Any]]) -> tuple[str, str]:
-    """Grade one CronJob for ``day`` from its status and any Jobs still kept."""
+def cron_first_time_on(schedule: str, day: date, tz: tzinfo = KST) -> datetime | None:
+    """The first time a 5-field schedule fires on ``day`` in ``tz``, or None."""
+
+    fields = schedule.split()
+    if len(fields) != 5 or not cron_due_on(schedule, day):
+        return None
+    minute, hour = fields[0], fields[1]
+    for h in range(24):
+        if not cron_field_matches(hour, h):
+            continue
+        for m in range(60):
+            if cron_field_matches(minute, m):
+                return datetime.combine(day, time(h, m), tz)
+    return None
+
+
+def cronjob_zone(spec: dict[str, Any]) -> tzinfo:
+    """The zone a CronJob's schedule is read in: ``spec.timeZone``, else UTC.
+
+    Without ``timeZone`` the controller uses its own local time, which is UTC
+    on this cluster (kubeadm static pods). An unknown name falls back to UTC
+    too rather than failing the whole section.
+    """
+
+    name = spec.get("timeZone")
+    if name:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    return timezone.utc
+
+
+def grade_cronjob(item: dict[str, Any], day: date, jobs: list[dict[str, Any]],
+                  now: datetime | None = None) -> tuple[str, str]:
+    """Grade one CronJob for ``day`` from its status and any Jobs still kept.
+
+    When the check runs on ``day`` itself, a CronJob whose first slot of the
+    day is still ahead (the post-close check's own forwarder at 16:35 while
+    the check starts at 16:30) has not been missed: it is reported as pending.
+    The slot is read in the CronJob's own zone (``cronjob_zone``). Once the
+    slot has passed with no run, it is graded as before.
+    """
 
     name = item["metadata"]["name"]
     spec = item.get("spec", {})
@@ -237,6 +279,11 @@ def grade_cronjob(item: dict[str, Any], day: date, jobs: list[dict[str, Any]]) -
         return WARN, f"{name}: suspended"
     if not cron_due_on(schedule, day):
         return INFO, f"{name}: not due on {day} ({schedule})"
+    if now is not None and now.astimezone(KST).date() == day:
+        first = cron_first_time_on(schedule, day, cronjob_zone(spec))
+        if first is not None and now < first:
+            return INFO, (f"{name}: pending — first run on {day} at {first.astimezone(KST):%H:%M} KST "
+                          f"({schedule} {spec.get('timeZone') or 'UTC'}), not run yet")
 
     mine = [j for j in jobs if _job_owner(j) == name and (to_kst(j.get("status", {}).get("startTime")) or datetime.min.replace(tzinfo=KST)).date() == day]
     if mine:
@@ -453,6 +500,15 @@ def _pair_rate_limited(http: list[tuple[datetime, str, int]]) -> tuple[int, list
     return retried, unrecovered
 
 
+# One line per failed tick: "watcher tick failed: <what> — <cause>". A tick's
+# traceback repeats the message, so counting matching lines would count one
+# failure twice; this line is the one count per tick. ``/state``'s
+# ``failures.<category>.count`` is no daily count either: it adds up every kind
+# of failure in that category since the watcher started (on 2026-12-30 it
+# read 2 for one ReadTimeout and the 09:00 degraded market_regime tick).
+TICK_FAILED = re.compile(r"watcher tick failed: (?P<what>.*?)(?: — (?P<cause>[A-Za-z][\w.]*))?\s*$")
+
+
 def summarize_watcher_log(lines: list[LogLine], opens: datetime, closes: datetime) -> dict[str, Any]:
     """HTTP status counts, 429 retries, warnings and session coverage."""
 
@@ -461,7 +517,11 @@ def summarize_watcher_log(lines: list[LogLine], opens: datetime, closes: datetim
     expected: Counter[str] = Counter()
     errors: Counter[str] = Counter()
     realtime_drops = 0
+    tick_failures: list[str] = []
     for line in lines:
+        failed = TICK_FAILED.search(line.text)
+        if failed:
+            tick_failures.append(f"{line.at:%H:%M:%S} {failed['cause'] or failed['what']}")
         match = _HTTP_LINE.search(line.text)
         if match:
             http.append((line.at, match["endpoint"], int(match["status"])))
@@ -499,6 +559,7 @@ def summarize_watcher_log(lines: list[LogLine], opens: datetime, closes: datetim
         "warnings": dict(warnings.most_common()),
         "expected_warnings": dict(expected.most_common()),
         "realtime_drops": realtime_drops,
+        "tick_failures": tick_failures,
         "errors": dict(errors.most_common()),
         "session_minutes": session_minutes,
         "session_minutes_with_reads": len(covered),
@@ -757,7 +818,7 @@ def check_cronjobs(kube: Kube, report: Report) -> None:
     cronjobs = kube.json("-n", kube.namespace, "get", "cronjobs").get("items", [])
     jobs = kube.json("-n", kube.namespace, "get", "jobs").get("items", [])
     for item in sorted(cronjobs, key=lambda c: c["metadata"]["name"]):
-        grade, text = grade_cronjob(item, report.day, jobs)
+        grade, text = grade_cronjob(item, report.day, jobs, now=datetime.now(KST))
         report.add(grade, "cronjobs", text)
 
 
@@ -860,6 +921,12 @@ def check_watcher(kube: Kube, report: Report, opens: datetime, closes: datetime)
         report.add(WARN, "watcher-log", f"x{count} {message}")
     for message, count in summary["expected_warnings"].items():
         report.add(INFO, "watcher-log", f"x{count} (expected) {message}")
+    if summary["tick_failures"]:
+        causes = Counter(item.split(" ", 1)[1] for item in summary["tick_failures"])
+        report.add(INFO, "watcher-log", (
+            f"failed ticks {len(summary['tick_failures'])} by cause {dict(causes)}: "
+            f"{summary['tick_failures'][:10]}"
+        ))
     if summary["realtime_drops"] > REALTIME_DROPS_WARN:
         report.add(WARN, "watcher-log", f"realtime stream dropped {summary['realtime_drops']} times")
 
@@ -1013,10 +1080,10 @@ def check_agent_host(report: Report, host: str, project: str) -> None:
         return
     probe = json.loads(done.stdout)
     report.data["agent_host"] = probe
-    grade_agent_host(report, probe)
+    grade_agent_host(report, probe, project=project)
 
 
-def grade_agent_host(report: Report, probe: dict[str, Any]) -> None:
+def grade_agent_host(report: Report, probe: dict[str, Any], project: str | None = None) -> None:
     path_exists = probe.get("daemon_codex_path_exists")
     daemon_path = probe.get("daemon_codex_path") or ""
     current = probe.get("codex_current") or ""
@@ -1036,9 +1103,21 @@ def grade_agent_host(report: Report, probe: dict[str, Any]) -> None:
         report.add(WARN, "agents", f"multica daemon processes: {probe.get('daemon_processes')}")
     # Without the issue list the day's agent runs went unchecked, which must
     # not read as a clean pass.
-    if probe.get("issue_search_error"):
+    # An empty issue list must never read as a clean day: a trading day always
+    # has at least the brief and the wrap.
+    if project is not None and not project:
+        report.add(WARN, "agents", (
+            "no Multica trading project given (--multica-project / MULTICA_PROJECT / OPS_TRADE_PROJECT): "
+            "the day's agent runs were not checked"
+        ))
+    elif probe.get("issue_search_error"):
         report.add(WARN, "agents", (
             f"multica issue search failed, the day's agent runs were not checked: {probe['issue_search_error'][:200]}"
+        ))
+    elif not probe.get("issues") and is_krx_trading_day(report.day):
+        report.add(WARN, "agents", (
+            f"multica issue search found no issue of {report.day} in the trading project: "
+            "the brief and wrap were not checked (wrong project, or they never ran)"
         ))
     for issue in probe.get("issues") or []:
         label = f"{issue.get('identifier')} [{issue.get('status')}] {issue.get('title')}"
@@ -1122,7 +1201,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--namespace", default="tools")
     parser.add_argument("--kubectl", default="kubectl")
     parser.add_argument("--agent-host", default=os.environ.get("OPS_AGENT_HOST", ""))
-    parser.add_argument("--multica-project", default=os.environ.get("MULTICA_PROJECT", ""))
+    # The agent host's daemon drops every MULTICA_* key from an agent's custom
+    # env (isBlockedEnvKey, multica 0.14.0), so the post-close agent gets the
+    # trading project as OPS_TRADE_PROJECT. The Mac keeps MULTICA_PROJECT.
+    parser.add_argument("--multica-project",
+                        default=os.environ.get("MULTICA_PROJECT") or os.environ.get("OPS_TRADE_PROJECT", ""))
     parser.add_argument("--ingress-namespace", default=os.environ.get("OPS_INGRESS_NAMESPACE", ""))
     parser.add_argument("--ingress-deployment", default=os.environ.get("OPS_INGRESS_DEPLOYMENT", ""))
     parser.add_argument("--skip-dashboard", action="store_true")
