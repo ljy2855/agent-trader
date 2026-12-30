@@ -733,3 +733,112 @@ def test_certificate_is_read_from_a_real_handshake_even_when_expired(tmp_path):
         listener.close()
     assert pc.certificate_not_after(der) == not_after
     assert pc.grade_cert_expiry(not_after, datetime(2026, 12, 28, 9, 0, tzinfo=KST))[0] == pc.ALERT
+
+
+# --- 2026-12-30 first Multica shadow run -------------------------------------
+
+def test_empty_trading_project_is_a_warning_not_an_empty_list():
+    # The agent host's daemon drops MULTICA_* keys from custom env, so the
+    # script ran with no project and listed no issues without a word.
+    report = pc.Report(FRIDAY)
+    pc.grade_agent_host(report, _probe(issues=[]), project="")
+    texts = [f.text for f in report.findings if f.grade == pc.WARN]
+    assert any("no Multica trading project" in t for t in texts)
+
+
+def test_trading_day_with_no_issues_is_a_warning():
+    report = pc.Report(FRIDAY)
+    pc.grade_agent_host(report, _probe(issues=[]), project="trading")
+    assert any("found no issue" in f.text for f in report.findings if f.grade == pc.WARN)
+
+
+def test_project_falls_back_to_ops_trade_project(monkeypatch):
+    seen = {}
+    monkeypatch.delenv("MULTICA_PROJECT", raising=False)
+    monkeypatch.setenv("OPS_TRADE_PROJECT", "trading")
+    monkeypatch.setattr(pc, "check_agent_host", lambda report, host, project: seen.setdefault("p", project))
+    for name in ("check_cronjobs", "check_watcher", "check_dashboard"):
+        monkeypatch.setattr(pc, name, lambda *a, **k: None)
+    pc.main(["--date", "2026-12-30", "--agent-host", "local", "--skip-dashboard"])
+    assert seen["p"] == "trading"
+
+
+def test_mac_project_still_wins(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("MULTICA_PROJECT", "mac")
+    monkeypatch.setenv("OPS_TRADE_PROJECT", "other")
+    monkeypatch.setattr(pc, "check_agent_host", lambda report, host, project: seen.setdefault("p", project))
+    for name in ("check_cronjobs", "check_watcher", "check_dashboard"):
+        monkeypatch.setattr(pc, name, lambda *a, **k: None)
+    pc.main(["--date", "2026-12-30", "--agent-host", "local", "--skip-dashboard"])
+    assert seen["p"] == "mac"
+
+
+def _seoul_cronjob(name, schedule, **kw):
+    item = _cronjob(name, schedule, **kw)
+    item["spec"]["timeZone"] = "Asia/Seoul"
+    return item
+
+
+def test_cronjob_whose_first_slot_is_still_ahead_is_not_a_miss():
+    day = date(2026, 12, 30)
+    now = datetime(2026, 12, 30, 16, 31, tzinfo=KST)
+    grade, text = pc.grade_cronjob(_seoul_cronjob("kiwoom-post-close-discord", "35 16 * * 1-5",
+                                                  last_scheduled="2026-12-29T07:35:00Z",
+                                                  last_success="2026-12-29T07:35:12Z"), day, [], now=now)
+    assert grade == pc.INFO and "pending" in text and "16:35" in text
+
+
+def test_cronjob_past_its_first_slot_is_still_graded():
+    day = date(2026, 12, 30)
+    now = datetime(2026, 12, 30, 16, 40, tzinfo=KST)
+    grade, _ = pc.grade_cronjob(_seoul_cronjob("kiwoom-post-close-discord", "35 16 * * 1-5",
+                                               last_scheduled="2026-12-29T07:35:00Z"), day, [], now=now)
+    assert grade == pc.ALERT
+    # Checking an earlier day grades as before, whatever the clock.
+    grade, text = pc.grade_cronjob(_seoul_cronjob("kiwoom-post-close-discord", "35 16 * * 1-5",
+                                                  last_scheduled="2026-12-29T07:35:00Z"), date(2026, 12, 29), [],
+                                   now=now)
+    assert grade == pc.ALERT and "no success" in text
+
+
+def test_first_time_of_a_multi_slot_schedule():
+    assert pc.cron_first_time_on("30 16,17 * * 1-5", date(2026, 12, 30)).strftime("%H:%M") == "16:30"
+    assert pc.cron_first_time_on("*/10 9-15 * * 1-5", date(2026, 12, 30)).strftime("%H:%M") == "09:00"
+    assert pc.cron_first_time_on("30 16 * * 1-5", date(2026, 12, 27)) is None  # Sunday
+
+
+def test_failed_ticks_are_counted_once_each_from_the_tick_line():
+    day = date(2026, 12, 30)
+    raw = [
+        "2026-12-30T09:00:00.354+09:00 2026-12-30 00:00:00,354 WARNING kiwoom.watcher: planner degraded: "
+        "planner degraded — market_regime: 지수·등락 종목 수 불완전",
+        "2026-12-30T10:00:15.934+09:00 2026-12-30 01:00:15,934 WARNING kiwoom.watcher: planner failed (1 consecutive)",
+        "2026-12-30T10:00:15.935+09:00 2026-12-30 01:00:15,935 ERROR kiwoom.watcher: watcher tick failed: "
+        "ETF 배분을 위한 계좌 조회 불완전 — ReadTimeout",
+        "2026-12-30T10:00:15.936+09:00 Traceback (most recent call last):",
+        "2026-12-30T10:00:15.937+09:00 ValueError: ETF 배분을 위한 계좌 조회 불완전 — ReadTimeout",
+    ]
+    lines = pc.parse_kubelet_lines(raw, day)
+    opens, closes = pc.session_hours(day)
+    summary = pc.summarize_watcher_log(lines, opens, closes)
+    assert summary["tick_failures"] == ["10:00:15 ReadTimeout"]
+
+
+def test_pending_uses_the_cronjobs_own_zone():
+    # A UTC schedule "35 7 * * 1-5" is 16:35 KST too: pending at 16:31 KST,
+    # missed at 16:40 KST when there was no run.
+    item = _cronjob("utc-job", "35 7 * * 1-5", last_scheduled="2026-12-29T07:35:00Z",
+                    last_success="2026-12-29T07:35:12Z")
+    day = date(2026, 12, 30)
+    grade, text = pc.grade_cronjob(item, day, [], now=datetime(2026, 12, 30, 16, 31, tzinfo=KST))
+    assert grade == pc.INFO and "pending" in text and "16:35 KST" in text
+    grade, _ = pc.grade_cronjob(item, day, [], now=datetime(2026, 12, 30, 16, 40, tzinfo=KST))
+    assert grade == pc.ALERT
+
+
+def test_day_it_does_not_run_is_not_due_whatever_the_clock():
+    item = _seoul_cronjob("kiwoom-post-close-discord", "35 16 * * 1-5")
+    sunday = date(2027, 1, 3)
+    grade, text = pc.grade_cronjob(item, sunday, [], now=datetime(2027, 1, 3, 12, 0, tzinfo=KST))
+    assert grade == pc.INFO and "not due" in text

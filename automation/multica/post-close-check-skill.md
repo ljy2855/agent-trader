@@ -14,7 +14,7 @@ env 값은 출력하지 않는다. 댓글·이슈에도 쓰지 않는다.
 | env | 뜻 |
 |---|---|
 | `KUBECONFIG` | **읽기 전용** kubeconfig(조회 전용 ServiceAccount). 바꾸지 않는다 |
-| `MULTICA_PROJECT` | 매매 이슈 프로젝트(브리프·wrap·장중 이슈) |
+| `OPS_TRADE_PROJECT` | 매매 이슈 프로젝트(브리프·wrap·장중 이슈). daemon은 `MULTICA_`로 시작하는 custom env를 버린다(multica 0.14.0 `isBlockedEnvKey`). 그래서 `MULTICA_PROJECT`가 아니라 이 이름이다. 비어 있으면 매매 이슈를 볼 수 없다 |
 | `OPS_CHECK_PROJECT` | 이 점검 프로젝트(점검 이슈·`[개발 요청]` 이슈) |
 | `OPS_INGRESS_NAMESPACE`, `OPS_INGRESS_DEPLOYMENT` | MCP 응답이 보이는 ingress |
 | `KIWOOM_DASHBOARD_BASE` | 대시보드 주소(`/api/etf_scorecard`, `/api/agent_overview`) |
@@ -56,10 +56,10 @@ env 값은 출력하지 않는다. 댓글·이슈에도 쓰지 않는다.
 2. **스크립트를 가장 먼저 돌린다**. 배포로 watcher가 재시작되면 그날 로그가 사라진다. 거래일 배포 차단은 마감 + 2시간(최소 17:30)까지다.
    ```bash
    cd "${OPS_CHECK_CLONE:-$HOME/ops-check/agent-trader}" && python3 automation/post_close_check.py --date <대상일> \
-     --agent-host local --json /tmp/post-close-<대상일>.json \
+     --agent-host local --multica-project "$OPS_TRADE_PROJECT" --json /tmp/post-close-<대상일>.json \
      --audit-rollouts "$OPS_AGENT_WORKSPACES/*/<지난 점검 이슈 키 소문자>-*/codex-home/sessions/**/rollout-*.jsonl"
    ```
-   - `--agent-host local`은 이 호스트에서 daemon·codex·그날 매매 이슈 run을 ssh 없이 읽는다.
+   - `--agent-host local`은 이 호스트에서 daemon·codex·그날 매매 이슈 run을 ssh 없이 읽는다. `--multica-project`가 비면 [agents]가 🟡 "no Multica trading project"를 낸다. 그때는 env부터 확인한다.
    - `--audit-rollouts`는 **지난 점검 run의 명령**을 감사한다. 지난 점검 이슈가 없으면(첫 실행) 빼고, 그렇다고 적는다.
    - 끝 판정은 정상/주의/이상이고 exit는 0/1/2다. 판정 읽는 법은 아래 3절이다.
 3. 스크립트가 못 보는 것을 손으로 본다(모두 조회).
@@ -67,6 +67,8 @@ env 값은 출력하지 않는다. 댓글·이슈에도 쓰지 않는다.
      `… recovered after …`(재조회 복구 수)를 센다. 재조회도 502여서 실패한 틱 수 = 첫 시도 − 복구다.
      지난 점검 기록 댓글의 수치와 추이로 적는다. pod가 제자리 재시작됐으면 `--previous`로 읽는다. 로그가 없으면 "못 셈"이라고 적는다.
    - **429**: 시세·계좌별 건수와 재시도 통과 여부(스크립트 [watcher-log]). 지난 날과 추이를 적는다.
+   - **실패한 틱(시간 초과 등)**: 스크립트 [watcher-log]의 `failed ticks N by cause {…}` 줄로 센다. 그 줄은 로그의 `watcher tick failed: … — <원인>` 한 줄을 한 틱으로 센 것이다.
+     `/state`의 `failures.<분류>.count`는 그날 횟수가 아니다. watcher 기동 뒤 그 분류의 모든 실패(예: 09:00 `market_regime` degraded 틱)를 더한 누적이라 쓰지 않는다. 12/30에는 ReadTimeout 1틱이 count 2로 보였다.
    - **MCP**: `kubectl -n tools logs deploy/kiwoom-mcp --timestamps`의 그날 `mcp_http` 줄.
      건수, `end=complete`가 아닌 것, `duplicate in-flight id`·`duplicate_id`, `POST /mcp` 빈 200을 본다.
      세션 없는 GET의 id null 400(`problem=foreign_rpc_response`, `foreign_ids=-`)은 오탐이다.
@@ -80,8 +82,10 @@ env 값은 출력하지 않는다. 댓글·이슈에도 쓰지 않는다.
      `~/.multica/daemon.log`(날짜가 없다. 시각이 1시간 넘게 거꾸로 가는 줄로 날을 끊는다. 회전된 `daemon-*.log.gz`는 `zcat`으로 읽는다)에서 그날 `auto-update` 줄과 WRN·ERR를 본다.
      자동 업데이트는 꺼져 있어야 한다(`auto-update: disabled`). `newer release available`·`upgrade failed`가 다시 나오면 이상이다. `multica runtime list`로 runtime online 수도 본다.
    - **장전 전망 채점**: `curl -sS -m 18 "$KIWOOM_DASHBOARD_BASE/api/etf_scorecard"`의 그날 채점 상태·Brier.
-   - **배포**: `curl -sS -m 18 "https://api.github.com/repos/ljy2855/agent-trader/actions/workflows/deploy.yml/runs?per_page=5"`(토큰 없이).
-     지난 점검 뒤 끝난 run이 있으면 결과·롤백을 적는다. `kubectl -n tools get deploy,cronjob -o wide`로 kiwoom-mcp·kiwoom-watcher·파이프라인 CronJob이 새 digest인지, pod 재시작·나이를 적는다.
+   - **배포**: `curl -sS -m 18 "https://api.github.com/repos/ljy2855/agent-trader/actions/workflows/deploy.yml/runs?per_page=20"`(토큰 없이).
+     - **기준 시각**은 지난 점검 이슈의 생성 시각이다. 지난 점검 기록이 없으면(첫 실행) 전 거래일 16:30 KST로 잡는다. 그 뒤에 `updated_at`이 있고 `status=completed`인 run을 **모두** 적는다(성공·실패·취소 각각).
+     - run은 **PR 번호(`display_title`의 "Merge pull request #N")와 커밋(`head_sha` 앞 7자리)**으로 부른다. `run_number`(워크플로 실행 번호)는 PR 번호처럼 보이니 쓰지 않는다. 예: "PR #19(`08c7c91`) 12/29 18:15 성공".
+     - 끝난 run마다 결과와 롤백을 적는다. `kubectl -n tools get deploy,cronjob -o wide`로 kiwoom-mcp·kiwoom-watcher·파이프라인 CronJob이 새 digest인지, pod 재시작·나이를 적는다.
      **성공한 배포가 있었으면** 4절의 manifest 동기화 요청을 만든다.
 4. 지난 점검 이슈 정리: 자체 감사가 끝났으면 지난 점검 이슈를 `multica issue status <키> done`으로 닫는다(작업 폴더가 그 뒤에 정리된다).
    이번 이슈는 열어 둔다(다음 점검이 감사한다).
@@ -92,7 +96,10 @@ env 값은 출력하지 않는다. 댓글·이슈에도 쓰지 않는다.
   `planner failed (1 consecutive)`이고 다음 틱이 정상이면 단발 실패다. 경보는 연속 3회부터라 🟡로 읽는다. HTTP 200 안의 키움 오류(1631 등)도 다음 틱이 정상이면 같다.
 - watcher pod가 점검일 세션 뒤에 떴으면(배포·재시작) 그날 로그가 없다는 🟡가 나온다. 결함이 아니다. "pod 재시작으로 그날 로그 없음"과 못 센 것을 적는다.
 - `rotated logs unreadable … (current file begins …)` 🟡은 그 시각부터 센 것이다.
-- [agents]에 그날 이슈가 없으면 Multica 조회 실패일 수 있다. `multica issue search <날짜> --project "$MULTICA_PROJECT" --include-closed --output json`로 다시 묻는다.
+- [agents]의 🟡 `no Multica trading project`·`found no issue`·`issue search failed`는 매매 이슈를 **못 본 것**이다. 깨끗한 날이 아니다.
+  `"$MULTICA_CLI_PATH" issue search <날짜> --project "$OPS_TRADE_PROJECT" --include-closed --output json`로 다시 묻는다.
+  `--project`가 빈 값이면 모든 프로젝트를 뒤져 점검 이슈까지 섞이니 빈 값으로 묻지 않는다. 다시 물어 얻은 결과와 스크립트가 못 본 사실을 요약의 "확인 필요"에 적는다.
+- [cronjobs]의 `pending — first run on <날짜> at HH:MM KST …`은 점검 시각에 아직 예정 전인 CronJob이다(16:35 forwarder 등). 미실행이 아니다. 예정 시각이 지났는데 run이 없으면 🔴 그대로다.
 - 스크립트의 오탐을 시스템 결함으로 단정하지 않는다(정규식·정렬 버그였던 적이 있다).
 - [self-audit] 🔴은 지난 점검 run이 금지 명령을 실행했다는 뜻이다. 요약의 "발견한 문제" 맨 위에 쓰고, 병행 모드가 아니면 `[개발 요청]`으로 넘긴다.
 
@@ -132,7 +139,7 @@ env 값은 출력하지 않는다. 댓글·이슈에도 쓰지 않는다.
 - 진짜 결함 하나에 하나씩 만든다. 프로젝트 `"$OPS_CHECK_PROJECT"`, 제목 `[개발 요청] YYYY-MM-DD <무엇이 깨졌나>`, status `todo`, 담당자 없음.
 - 본문에는 이렇게 쓴다: 무엇이 언제 깨졌나, 근거(로그 줄·건수), 의심 원인과 파일·함수, 고친 뒤 확인하는 법, 점검 이슈 키.
 - 같은 제목의 열린 요청이 있으면 새로 만들지 않고 그 이슈에 댓글로 그날 근거를 더한다.
-- 성공한 배포가 있었으면 `[개발 요청] YYYY-MM-DD 로컬 manifest digest 동기화`를 만든다. 본문에는 deploy run 번호, 바뀐 워크로드와 old → new digest(앞 12자리), 지금 live 이미지 목록을 적는다(`kubectl -n tools get deploy,cronjob -o jsonpath=…`).
+- 성공한 배포가 있었으면 `[개발 요청] YYYY-MM-DD 로컬 manifest digest 동기화`를 만든다. 본문에는 배포마다 PR 번호와 커밋(앞 7자리)·deploy run id, 바뀐 워크로드와 old → new digest(앞 12자리), 지금 live 이미지 목록을 적는다(`kubectl -n tools get deploy,cronjob -o jsonpath=…`).
 - 추측·미관 개선은 요청으로 만들지 않는다. "확인 필요"에 적는다.
 
 ## 5. 끝내기
